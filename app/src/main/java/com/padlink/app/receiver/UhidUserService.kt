@@ -91,13 +91,17 @@ class UhidUserService : IUhidService.Stub {
         }
     }
 
-    override fun releaseAll() = synchronized(lock) {
-        mouseFd?.let { writeInputLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
-        keyboardFd?.let { writeInputLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
+    override fun releaseAll() {
+        synchronized(lock) {
+            mouseFd?.let { writeInputLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
+            keyboardFd?.let { writeInputLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
+        }
     }
 
-    override fun closeDevices() = synchronized(lock) {
-        closeLocked()
+    override fun closeDevices() {
+        synchronized(lock) {
+            closeLocked()
+        }
     }
 
     override fun getStatus(): String = synchronized(lock) {
