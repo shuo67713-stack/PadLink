@@ -2,13 +2,17 @@ package com.padlink.app
 
 import android.view.KeyEvent
 import com.padlink.app.net.LanDiscovery
+import com.padlink.app.net.QrPairing
 import com.padlink.app.protocol.HidKeyMapper
 import com.padlink.app.protocol.HidKeyboardState
 import com.padlink.app.protocol.PadLinkProtocol
+import com.padlink.app.protocol.ReturnEdgeDetector
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
@@ -100,5 +104,65 @@ class ProtocolAndHidTest {
         assertEquals(27189, parsed.port)
 
         assertNull(LanDiscovery.parseBeacon("OTHER|1|foo|27189", "192.168.43.1", 1234L))
+    }
+
+    @Test
+    fun qrPairingRoundTripsMultiIpAndFallbacks() {
+        val uri = QrPairing.encodeUri(
+            ips = listOf("192.168.43.1", "10.0.0.8"),
+            port = 27189,
+            name = "OPPO Pad 3 Pro"
+        )
+        val decoded = QrPairing.decodeUri(uri)
+        assertNotNull(decoded)
+        assertEquals(listOf("192.168.43.1", "10.0.0.8"), decoded!!.ips)
+        assertEquals(27189, decoded.port)
+        assertEquals("OPPO Pad 3 Pro", decoded.name)
+
+        val plainIp = QrPairing.decodeUri("192.168.1.20")
+        assertNotNull(plainIp)
+        assertEquals(listOf("192.168.1.20"), plainIp!!.ips)
+        assertEquals(PadLinkProtocol.CONTROL_PORT, plainIp.port)
+
+        val hostPort = QrPairing.decodeUri("192.168.1.20:28000")
+        assertNotNull(hostPort)
+        assertEquals(28000, hostPort!!.port)
+
+        assertNull(QrPairing.decodeUri("https://example.com"))
+        assertNull(QrPairing.decodeUri("padlink://v1?ips=not_an_ip&port=27189"))
+    }
+
+    @Test
+    fun returnEdgeDetectorRespectsCooldownDirectionAndThreshold() {
+        val detector = ReturnEdgeDetector(cooldownMs = 400L, pushThreshold = 30)
+        detector.onEnterRemote(PadLinkProtocol.EDGE_LEFT, nowMs = 1000L)
+        detector.onEdgeHover(true)
+
+        // Within cooldown: must not trigger even with strong push left
+        assertFalse(detector.onMouseDeltaX(-50, nowMs = 1200L))
+
+        // After cooldown: pushing right (into receiver screen) must not trigger
+        assertFalse(detector.onMouseDeltaX(40, nowMs = 1500L))
+
+        // Pushing left accumulates and cancels if user reverses
+        assertFalse(detector.onMouseDeltaX(-20, nowMs = 1550L))
+        assertFalse(detector.onMouseDeltaX(5, nowMs = 1560L))
+        assertFalse(detector.onMouseDeltaX(-20, nowMs = 1570L))
+
+        // Reaching threshold triggers exactly once
+        assertTrue(detector.onMouseDeltaX(-10, nowMs = 1580L))
+        assertFalse(detector.onMouseDeltaX(-50, nowMs = 1600L))
+
+        // Re-entering on RIGHT edge works symmetrically
+        detector.onEnterRemote(PadLinkProtocol.EDGE_RIGHT, nowMs = 2000L)
+        detector.onEdgeHover(true)
+        assertFalse(detector.onMouseDeltaX(15, nowMs = 2500L))
+        assertTrue(detector.onMouseDeltaX(15, nowMs = 2520L))
+    }
+
+    @Test
+    fun oppositeEdgeSwapsLeftAndRight() {
+        assertEquals(PadLinkProtocol.EDGE_RIGHT, PadLinkProtocol.oppositeEdge(PadLinkProtocol.EDGE_LEFT))
+        assertEquals(PadLinkProtocol.EDGE_LEFT, PadLinkProtocol.oppositeEdge(PadLinkProtocol.EDGE_RIGHT))
     }
 }

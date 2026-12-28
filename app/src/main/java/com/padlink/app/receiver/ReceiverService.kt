@@ -15,10 +15,14 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.SystemClock
+import android.provider.Settings
 import com.padlink.app.BuildConfig
 import com.padlink.app.IUhidService
 import com.padlink.app.net.LanDiscovery
 import com.padlink.app.protocol.PadLinkProtocol
+import com.padlink.app.protocol.ReturnEdgeDetector
+import com.padlink.app.ui.EdgeTriggerOverlay
 import rikka.shizuku.Shizuku
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -49,11 +53,15 @@ class ReceiverService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
+    private val detectorLock = Any()
+    private val outputLock = Any()
+    private val returnDetector = ReturnEdgeDetector()
 
     private var uhidService: IUhidService? = null
     private var serverSocket: ServerSocket? = null
     private var activeClient: Socket? = null
     private var acceptThread: Thread? = null
+    private var returnEdgeOverlay: EdgeTriggerOverlay? = null
     private val broadcaster = LanDiscovery.Broadcaster(PadLinkProtocol.CONTROL_PORT)
 
     private val userServiceArgs by lazy {
@@ -94,6 +102,15 @@ class ReceiverService : Service() {
             uhidService = null
             if (running.get()) {
                 updateStatus("Shizuku 服务已断开")
+            }
+        }
+    }
+
+    override fun onCreate() {
+        super.onCreate()
+        returnEdgeOverlay = EdgeTriggerOverlay(this) { inEdge ->
+            synchronized(detectorLock) {
+                returnDetector.onEdgeHover(inEdge)
             }
         }
     }
@@ -164,7 +181,7 @@ class ReceiverService : Service() {
 
     private fun handleClient(client: Socket) {
         val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
-        updateStatus("已被主控端接管：$remoteIp")
+        updateStatus("已被主控端连线：$remoteIp")
         try {
             val input = DataInputStream(BufferedInputStream(client.getInputStream(), 1024))
             val output = DataOutputStream(BufferedOutputStream(client.getOutputStream(), 1024))
@@ -174,15 +191,46 @@ class ReceiverService : Service() {
                 when (frame.type) {
                     PadLinkProtocol.MSG_MOUSE -> {
                         runCatching { uhidService?.writeMouse(frame.payload) }
+                        if (frame.payload.size == PadLinkProtocol.MOUSE_REPORT_SIZE) {
+                            val dx = frame.payload[1].toInt()
+                            val shouldReturn = synchronized(detectorLock) {
+                                returnDetector.onMouseDeltaX(dx, SystemClock.uptimeMillis())
+                            }
+                            if (shouldReturn) {
+                                runCatching { uhidService?.releaseAll() }
+                                mainHandler.post { returnEdgeOverlay?.hide() }
+                                synchronized(outputLock) {
+                                    PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_RETURN_HOST, ByteArray(0))
+                                }
+                            }
+                        }
                     }
                     PadLinkProtocol.MSG_KEYBOARD -> {
                         runCatching { uhidService?.writeKeyboard(frame.payload) }
                     }
                     PadLinkProtocol.MSG_RELEASE_ALL -> {
                         runCatching { uhidService?.releaseAll() }
+                        mainHandler.post { returnEdgeOverlay?.hide() }
+                    }
+                    PadLinkProtocol.MSG_EDGE_ENTER -> {
+                        val returnEdge = if (frame.payload.isNotEmpty()) {
+                            frame.payload[0]
+                        } else {
+                            PadLinkProtocol.EDGE_LEFT
+                        }
+                        synchronized(detectorLock) {
+                            returnDetector.onEnterRemote(returnEdge, SystemClock.uptimeMillis())
+                        }
+                        mainHandler.post {
+                            if (Settings.canDrawOverlays(this)) {
+                                returnEdgeOverlay?.show(returnEdge)
+                            }
+                        }
                     }
                     PadLinkProtocol.MSG_PING -> {
-                        PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_PONG, frame.payload)
+                        synchronized(outputLock) {
+                            PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_PONG, frame.payload)
+                        }
                     }
                     PadLinkProtocol.MSG_CLIPBOARD -> {
                         val text = String(frame.payload, StandardCharsets.UTF_8)
@@ -196,6 +244,7 @@ class ReceiverService : Service() {
         } catch (_: Throwable) {
             // client disconnected
         } finally {
+            mainHandler.post { returnEdgeOverlay?.hide() }
             runCatching { uhidService?.releaseAll() }
             runCatching { client.close() }
             if (activeClient === client) {
@@ -219,6 +268,7 @@ class ReceiverService : Service() {
         running.set(false)
         isRunning = false
         broadcaster.stop()
+        mainHandler.post { returnEdgeOverlay?.hide() }
         runCatching { activeClient?.close() }
         runCatching { serverSocket?.close() }
         acceptThread?.interrupt()

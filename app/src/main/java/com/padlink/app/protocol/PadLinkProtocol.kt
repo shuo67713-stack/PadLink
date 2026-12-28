@@ -21,6 +21,13 @@ object PadLinkProtocol {
     const val MSG_PING: Byte = 0x04
     const val MSG_PONG: Byte = 0x05
     const val MSG_RELEASE_ALL: Byte = 0x06
+    const val MSG_EDGE_ENTER: Byte = 0x07
+    const val MSG_RETURN_HOST: Byte = 0x08
+
+    const val EDGE_LEFT: Byte = 1
+    const val EDGE_RIGHT: Byte = 2
+
+    fun oppositeEdge(edge: Byte): Byte = if (edge == EDGE_LEFT) EDGE_RIGHT else EDGE_LEFT
 
     const val MOUSE_REPORT_SIZE = 5
     const val KEYBOARD_REPORT_SIZE = 8

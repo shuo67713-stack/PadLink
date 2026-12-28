@@ -4,23 +4,31 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.provider.Settings
 import android.text.InputType
+import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.EditText
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
-import com.padlink.app.host.HostControlActivity
+import com.journeyapps.barcodescanner.ScanContract
+import com.journeyapps.barcodescanner.ScanOptions
+import com.padlink.app.host.HostSessionService
 import com.padlink.app.net.DiscoveredDevice
 import com.padlink.app.net.LanDiscovery
+import com.padlink.app.net.QrPairing
 import com.padlink.app.protocol.PadLinkProtocol
 import com.padlink.app.receiver.ReceiverService
 import rikka.shizuku.Shizuku
+import java.util.Locale
 
 class MainActivity : AppCompatActivity() {
 
@@ -28,16 +36,38 @@ class MainActivity : AppCompatActivity() {
         private const val SHIZUKU_REQ_CODE = 100
         private const val PREF_NAME = "padlink_prefs"
         private const val KEY_LAST_IP = "last_ip"
+        private const val KEY_CROSSING_EDGE = "crossing_edge"
     }
 
     private lateinit var infoText: TextView
-    private lateinit var shizukuText: TextView
-    private lateinit var receiverStatusText: TextView
-    private lateinit var receiverToggleBtn: Button
+    private lateinit var overlayStatusText: TextView
+    private lateinit var overlayPermBtn: Button
+    private lateinit var edgeDirectionBtn: Button
+    private lateinit var hostSessionPanel: LinearLayout
+    private lateinit var hostSessionStatusText: TextView
     private lateinit var ipInput: EditText
     private lateinit var discoveredContainer: LinearLayout
 
+    private lateinit var shizukuText: TextView
+    private lateinit var receiverStatusText: TextView
+    private lateinit var receiverToggleBtn: Button
+    private lateinit var qrContainer: LinearLayout
+    private lateinit var qrImageView: ImageView
+    private lateinit var qrHintText: TextView
+
     private var discoveryListener: LanDiscovery.Listener? = null
+
+    private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
+        val raw = result.contents ?: return@registerForActivityResult
+        val parsed = QrPairing.decodeUri(raw)
+        if (parsed == null) {
+            Toast.makeText(this, "未识别到有效的 PadLink 二维码", Toast.LENGTH_LONG).show()
+            return@registerForActivityResult
+        }
+        ipInput.setText(parsed.primaryIp)
+        Toast.makeText(this, "扫码成功，正在连接 ${parsed.name}...", Toast.LENGTH_SHORT).show()
+        startHostSession(parsed.ips, parsed.port, parsed.name)
+    }
 
     private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
         runOnUiThread { refreshShizukuState() }
@@ -60,6 +90,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        HostSessionService.crossingEdge = loadCrossingEdge()
         setContentView(buildUi())
 
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
@@ -69,15 +100,23 @@ class MainActivity : AppCompatActivity() {
         ReceiverService.onStatusChanged = { running, msg ->
             updateReceiverUi(running, msg)
         }
+        HostSessionService.onStateChanged = {
+            updateHostSessionUi()
+        }
+
         updateReceiverUi(ReceiverService.isRunning, ReceiverService.currentStatus)
+        updateHostSessionUi()
+        refreshOverlayState()
         refreshShizukuState()
     }
 
     override fun onResume() {
         super.onResume()
         refreshLocalInfo()
+        refreshOverlayState()
         refreshShizukuState()
         updateReceiverUi(ReceiverService.isRunning, ReceiverService.currentStatus)
+        updateHostSessionUi()
         startDiscovery()
     }
 
@@ -89,6 +128,7 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         stopDiscovery()
         ReceiverService.onStatusChanged = null
+        HostSessionService.onStateChanged = null
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeRequestPermissionResultListener(permListener)
@@ -102,12 +142,12 @@ class MainActivity : AppCompatActivity() {
 
         val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(44, 56, 44, 56)
+            setPadding(44, 52, 44, 56)
         }
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink 双平板键鼠直连"
+            text = "PadLink v2.0 双平板无缝键鼠"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
@@ -115,15 +155,102 @@ class MainActivity : AppCompatActivity() {
         infoText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.parseColor("#9AA4B2"))
-            setPadding(0, 12, 0, 28)
+            setPadding(0, 10, 0, 22)
         }
         root.addView(infoText)
 
+        // Overlay permission banner (enables Apple Universal Control edge-crossing without blocking screen)
+        val overlayCard = makeCard("苹果式边缘划屏（悬浮窗权限）")
+        overlayStatusText = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.parseColor("#D0D7E2"))
+            setPadding(0, 0, 0, 10)
+        }
+        overlayPermBtn = Button(this).apply {
+            text = "一键开启悬浮窗权限"
+            setOnClickListener { openOverlaySettings() }
+        }
+        overlayCard.addView(overlayStatusText)
+        overlayCard.addView(overlayPermBtn)
+        root.addView(overlayCard)
+
         // Card 1: Host Mode
         val hostCard = makeCard("主控端（连蓝牙键鼠的平板）")
+
+        val hostActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 14)
+        }
+        val scanBtn = Button(this).apply {
+            text = "扫码直连"
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { launchQrScanner() }
+        }
+        edgeDirectionBtn = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.3f).apply {
+                marginStart = 16
+            }
+            setOnClickListener { toggleCrossingEdge() }
+        }
+        refreshEdgeButtonText()
+        hostActionRow.addView(scanBtn)
+        hostActionRow.addView(edgeDirectionBtn)
+        hostCard.addView(hostActionRow)
+
+        // Active host session controls (hidden when disconnected)
+        hostSessionPanel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(Color.parseColor("#142235"))
+            setPadding(24, 20, 24, 20)
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { bottomMargin = 16 }
+            visibility = View.GONE
+        }
+        hostSessionStatusText = TextView(this).apply {
+            textSize = 14f
+            setTextColor(Color.parseColor("#A8D1FF"))
+            setPadding(0, 0, 0, 12)
+        }
+        val sessionBtnRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        val enterNowBtn = Button(this).apply {
+            text = "切到另一台"
+            setOnClickListener {
+                startService(Intent(this@MainActivity, HostSessionService::class.java).apply {
+                    action = HostSessionService.ACTION_ENTER_REMOTE
+                })
+            }
+        }
+        val clipBtn = Button(this).apply {
+            text = "发剪贴板"
+            setOnClickListener {
+                val ok = HostSessionService.sendLocalClipboard(this@MainActivity)
+                Toast.makeText(
+                    this@MainActivity,
+                    if (ok) "已发送本机剪贴板" else "剪贴板为空或未连接",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+        }
+        val disconnectBtn = Button(this).apply {
+            text = "断开"
+            setOnClickListener {
+                startService(Intent(this@MainActivity, HostSessionService::class.java).apply {
+                    action = HostSessionService.ACTION_DISCONNECT
+                })
+            }
+        }
+        sessionBtnRow.addView(enterNowBtn)
+        sessionBtnRow.addView(clipBtn)
+        sessionBtnRow.addView(disconnectBtn)
+        hostSessionPanel.addView(hostSessionStatusText)
+        hostSessionPanel.addView(sessionBtnRow)
+        hostCard.addView(hostSessionPanel)
+
         discoveredContainer = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 8, 0, 16)
+            setPadding(0, 4, 0, 14)
         }
         hostCard.addView(discoveredContainer)
 
@@ -132,7 +259,7 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.HORIZONTAL
         }
         ipInput = EditText(this).apply {
-            hint = "手动输入被控平板 IP（如 192.168.43.1）"
+            hint = "或手动输入被控平板 IP（如 192.168.43.1）"
             setText(prefs.getString(KEY_LAST_IP, ""))
             setTextColor(Color.WHITE)
             setHintTextColor(Color.parseColor("#6E7785"))
@@ -144,9 +271,9 @@ class MainActivity : AppCompatActivity() {
             setOnClickListener {
                 val ip = ipInput.text.toString().trim()
                 if (ip.isEmpty()) {
-                    Toast.makeText(this@MainActivity, "请先选择设备或输入 IP", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(this@MainActivity, "请先扫码、选择设备或输入 IP", Toast.LENGTH_SHORT).show()
                 } else {
-                    launchHostControl(ip, PadLinkProtocol.CONTROL_PORT, ip)
+                    startHostSession(listOf(ip), PadLinkProtocol.CONTROL_PORT, ip)
                 }
             }
         }
@@ -155,17 +282,17 @@ class MainActivity : AppCompatActivity() {
         hostCard.addView(manualRow)
         root.addView(hostCard)
 
-        // Card 2: Receiver Mode
+        // Card 2: Receiver Mode (with QR code display)
         val receiverCard = makeCard("被控端（被控制的平板，需开启 Shizuku）")
         shizukuText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.parseColor("#8AB4F8"))
-            setPadding(0, 8, 0, 8)
+            setPadding(0, 4, 0, 8)
         }
         receiverStatusText = TextView(this).apply {
             textSize = 14f
             setTextColor(Color.parseColor("#D0D7E2"))
-            setPadding(0, 0, 0, 16)
+            setPadding(0, 0, 0, 14)
         }
         receiverToggleBtn = Button(this).apply {
             text = "启动被控端"
@@ -174,13 +301,37 @@ class MainActivity : AppCompatActivity() {
         receiverCard.addView(shizukuText)
         receiverCard.addView(receiverStatusText)
         receiverCard.addView(receiverToggleBtn)
+
+        qrContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            setPadding(0, 24, 0, 8)
+            visibility = View.GONE
+        }
+        qrImageView = ImageView(this).apply {
+            layoutParams = LinearLayout.LayoutParams(420, 420)
+            scaleType = ImageView.ScaleType.FIT_CENTER
+        }
+        qrHintText = TextView(this).apply {
+            textSize = 13f
+            setTextColor(Color.parseColor("#9AA4B2"))
+            gravity = Gravity.CENTER
+            setPadding(0, 12, 0, 0)
+        }
+        qrContainer.addView(qrImageView)
+        qrContainer.addView(qrHintText)
+        receiverCard.addView(qrContainer)
         root.addView(receiverCard)
 
         root.addView(TextView(this).apply {
-            text = "提示：\n1. 最快最稳：一台开 5GHz 热点，另一台直接连热点。\n2. 退出控制快捷键：Ctrl + Alt + Q。\n3. ColorOS 被控端需开启开发者选项中的无线调试及禁止权限监控。"
+            text = "无缝跨屏用法（像苹果通用控制）：\n" +
+                "1. 两台都开启「悬浮窗权限」，同连 5GHz Wi-Fi 或热点。\n" +
+                "2. 被控端启动后展示二维码 → 主控端点「扫码直连」秒连。\n" +
+                "3. 主控平板直接回桌面正常用你的 App，鼠标划向边缘自动穿到另一台，往回一划自动回来（完全不黑屏）。\n" +
+                "4. 随时也可以直接手指点一下主控屏幕，或按 Ctrl + Alt + Q 秒切回本机。"
             textSize = 13f
             setTextColor(Color.parseColor("#7D8590"))
-            setPadding(8, 24, 8, 0)
+            setPadding(8, 20, 8, 0)
         })
 
         return scroll
@@ -190,11 +341,11 @@ class MainActivity : AppCompatActivity() {
         val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.parseColor("#1B1F29"))
-            setPadding(32, 28, 32, 28)
+            setPadding(32, 26, 32, 26)
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { bottomMargin = 24 }
+            ).apply { bottomMargin = 22 }
         }
         card.addView(TextView(this).apply {
             text = title
@@ -208,6 +359,88 @@ class MainActivity : AppCompatActivity() {
     private fun refreshLocalInfo() {
         val ips = LanDiscovery.localIpv4Addresses().joinToString(" / ").ifBlank { "未连接局域网" }
         infoText.text = "本机: ${Build.MANUFACTURER} ${Build.MODEL}  |  IP: $ips"
+    }
+
+    private fun refreshOverlayState() {
+        val granted = Settings.canDrawOverlays(this)
+        if (granted) {
+            overlayStatusText.text = "✓ 已开启：主控端可边缘无缝划过去（不挡当前屏幕）；被控端可边缘往回划。"
+            overlayStatusText.setTextColor(Color.parseColor("#7EE787"))
+            overlayPermBtn.visibility = View.GONE
+        } else {
+            overlayStatusText.text = "未开启：开启后支持鼠标直接划过屏幕边缘无缝跨屏，且主控屏幕保持正常显示。"
+            overlayStatusText.setTextColor(Color.parseColor("#F2CC60"))
+            overlayPermBtn.visibility = View.VISIBLE
+        }
+    }
+
+    private fun openOverlaySettings() {
+        val intent = Intent(
+            Settings.ACTION_MANAGE_OVERLAY_PERMISSION,
+            Uri.parse("package:$packageName")
+        )
+        runCatching { startActivity(intent) }.onFailure {
+            Toast.makeText(this, "请在系统设置中为 PadLink 开启悬浮窗权限", Toast.LENGTH_LONG).show()
+        }
+    }
+
+    private fun loadCrossingEdge(): Byte {
+        val saved = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_CROSSING_EDGE, PadLinkProtocol.EDGE_RIGHT.toInt())
+        return if (saved == PadLinkProtocol.EDGE_LEFT.toInt()) PadLinkProtocol.EDGE_LEFT else PadLinkProtocol.EDGE_RIGHT
+    }
+
+    private fun toggleCrossingEdge() {
+        val next = if (HostSessionService.crossingEdge == PadLinkProtocol.EDGE_RIGHT) {
+            PadLinkProtocol.EDGE_LEFT
+        } else {
+            PadLinkProtocol.EDGE_RIGHT
+        }
+        HostSessionService.crossingEdge = next
+        getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_CROSSING_EDGE, next.toInt())
+            .apply()
+        refreshEdgeButtonText()
+
+        if (HostSessionService.isRunning) {
+            startService(Intent(this, HostSessionService::class.java).apply {
+                action = HostSessionService.ACTION_SET_EDGE
+                putExtra(HostSessionService.EXTRA_EDGE, next)
+            })
+        }
+    }
+
+    private fun refreshEdgeButtonText() {
+        edgeDirectionBtn.text = if (HostSessionService.crossingEdge == PadLinkProtocol.EDGE_RIGHT) {
+            "方向：往右边缘划出 →"
+        } else {
+            "方向：← 往左边缘划出"
+        }
+    }
+
+    private fun launchQrScanner() {
+        val options = ScanOptions().apply {
+            setDesiredBarcodeFormats(ScanOptions.QR_CODE)
+            setPrompt("对准被控平板上的 PadLink 二维码")
+            setBeepEnabled(false)
+            setOrientationLocked(false)
+        }
+        qrScanLauncher.launch(options)
+    }
+
+    private fun updateHostSessionUi() {
+        if (!HostSessionService.isRunning) {
+            hostSessionPanel.visibility = View.GONE
+            return
+        }
+        hostSessionPanel.visibility = View.VISIBLE
+        val rtt = if (HostSessionService.lastRttMs >= 0) {
+            String.format(Locale.US, " | 延迟 %.1f ms", HostSessionService.lastRttMs)
+        } else {
+            ""
+        }
+        hostSessionStatusText.text = "${HostSessionService.currentStatus}$rtt"
     }
 
     private fun refreshShizukuState() {
@@ -249,6 +482,29 @@ class MainActivity : AppCompatActivity() {
     private fun updateReceiverUi(running: Boolean, msg: String) {
         receiverStatusText.text = "状态：$msg"
         receiverToggleBtn.text = if (running) "停止被控端" else "启动被控端"
+        refreshReceiverQr(running)
+    }
+
+    private fun refreshReceiverQr(running: Boolean) {
+        if (!running) {
+            qrContainer.visibility = View.GONE
+            return
+        }
+        val ips = LanDiscovery.localIpv4Addresses()
+        if (ips.isEmpty()) {
+            qrContainer.visibility = View.GONE
+            return
+        }
+        val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+        val uri = QrPairing.encodeUri(ips, PadLinkProtocol.CONTROL_PORT, devName)
+        val bmp = QrPairing.generateQrBitmap(uri, 420)
+        if (bmp != null) {
+            qrImageView.setImageBitmap(bmp)
+            qrHintText.text = "用主控平板点「扫码直连」扫此码\n${ips.joinToString(" / ")}:${PadLinkProtocol.CONTROL_PORT}"
+            qrContainer.visibility = View.VISIBLE
+        } else {
+            qrContainer.visibility = View.GONE
+        }
     }
 
     private fun startDiscovery() {
@@ -268,7 +524,7 @@ class MainActivity : AppCompatActivity() {
         discoveredContainer.removeAllViews()
         if (devices.isEmpty()) {
             discoveredContainer.addView(TextView(this).apply {
-                text = "正在自动扫描同局域网/热点下的被控平板..."
+                text = "正在自动扫描同局域网/热点下的被控平板（扫不到可直接扫码直连）"
                 textSize = 13f
                 setTextColor(Color.parseColor("#8B949E"))
             })
@@ -276,24 +532,32 @@ class MainActivity : AppCompatActivity() {
         }
         for (dev in devices) {
             discoveredContainer.addView(Button(this).apply {
-                text = "直控：${dev.name} (${dev.ip})"
-                setOnClickListener { launchHostControl(dev.ip, dev.port, dev.name) }
+                text = "直连：${dev.name} (${dev.ip})"
+                setOnClickListener { startHostSession(listOf(dev.ip), dev.port, dev.name) }
             })
         }
     }
 
-    private fun launchHostControl(ip: String, port: Int, name: String) {
+    private fun startHostSession(ips: List<String>, port: Int, name: String) {
+        val clean = ArrayList(ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct())
+        if (clean.isEmpty()) return
+
         getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit()
-            .putString(KEY_LAST_IP, ip)
+            .putString(KEY_LAST_IP, clean.first())
             .apply()
 
-        startActivity(
-            Intent(this, HostControlActivity::class.java).apply {
-                putExtra(HostControlActivity.EXTRA_HOST_IP, ip)
-                putExtra(HostControlActivity.EXTRA_HOST_PORT, port)
-                putExtra(HostControlActivity.EXTRA_HOST_NAME, name)
-            }
-        )
+        val intent = Intent(this, HostSessionService::class.java).apply {
+            action = HostSessionService.ACTION_CONNECT
+            putStringArrayListExtra(HostSessionService.EXTRA_IPS, clean)
+            putExtra(HostSessionService.EXTRA_PORT, port)
+            putExtra(HostSessionService.EXTRA_NAME, name)
+            putExtra(HostSessionService.EXTRA_EDGE, HostSessionService.crossingEdge)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            startForegroundService(intent)
+        } else {
+            startService(intent)
+        }
     }
 }

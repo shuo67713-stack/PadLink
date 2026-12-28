@@ -1,164 +1,135 @@
 package com.padlink.app.host
 
-import android.content.ClipData
-import android.content.ClipboardManager
-import android.content.Context
 import android.graphics.Color
+import android.graphics.drawable.GradientDrawable
+import android.os.Build
 import android.os.Bundle
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
-import android.widget.Button
-import android.widget.LinearLayout
+import android.widget.FrameLayout
 import android.widget.TextView
-import android.widget.Toast
 import androidx.appcompat.app.AppCompatActivity
 import com.padlink.app.protocol.HidKeyboardState
 import com.padlink.app.protocol.PadLinkProtocol
-import java.util.Locale
-import java.io.BufferedInputStream
-import java.io.BufferedOutputStream
-import java.io.DataInputStream
-import java.io.DataOutputStream
-import java.net.InetSocketAddress
-import java.net.Socket
-import java.nio.charset.StandardCharsets
-import java.util.concurrent.LinkedBlockingQueue
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.truncate
 
 /**
- * Full-screen minimalist host control surface.
- * Captures Bluetooth mouse + physical keyboard natively via requestPointerCapture()
- * and streams raw HID reports over TCP_NODELAY with ~1-3ms LAN latency.
+ * 100% transparent, zero-animation pointer-capture Activity.
+ * Underlying apps on the host tablet remain completely visible (just like Apple Universal Control).
+ * Returns instantly to host when:
+ *   1) Mouse swipes back across receiver's return edge (MSG_RETURN_HOST)
+ *   2) User presses Ctrl + Alt + Q
+ *   3) User taps the host touchscreen with a finger
  */
 class HostControlActivity : AppCompatActivity() {
 
     companion object {
-        const val EXTRA_HOST_IP = "host_ip"
-        const val EXTRA_HOST_PORT = "host_port"
         const val EXTRA_HOST_NAME = "host_name"
+        const val EXTRA_CROSSING_EDGE = "crossing_edge"
     }
 
-    private lateinit var capturePad: View
-    private lateinit var statusText: TextView
-    private lateinit var rttText: TextView
-    private lateinit var captureStateText: TextView
+    private lateinit var capturePad: FrameLayout
+    private lateinit var pillHint: TextView
 
-    private val running = AtomicBoolean(true)
-    private val connected = AtomicBoolean(false)
-    private val sendQueue = LinkedBlockingQueue<PadLinkProtocol.Frame>()
     private val keyboardState = HidKeyboardState()
-
-    private var socket: Socket? = null
     private var residualDx = 0f
     private var residualDy = 0f
     private var residualVScroll = 0f
     private var residualHScroll = 0f
     private var lastButtons = 0
+    private var exiting = false
+    private var everCaptured = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        disableTransitions()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
 
-        val targetIp = intent.getStringExtra(EXTRA_HOST_IP).orEmpty()
-        val targetPort = intent.getIntExtra(EXTRA_HOST_PORT, PadLinkProtocol.CONTROL_PORT)
-        val targetName = intent.getStringExtra(EXTRA_HOST_NAME).orEmpty().ifBlank { targetIp }
-
-        if (targetIp.isBlank()) {
-            finish()
+        if (!HostSessionService.isConnected) {
+            finishSilently()
             return
         }
 
-        setContentView(buildUi(targetName, targetIp))
+        val targetName = intent.getStringExtra(EXTRA_HOST_NAME).orEmpty()
+            .ifBlank { HostSessionService.targetDisplayName.ifBlank { "另一台平板" } }
+        val crossingEdge = intent.getByteExtra(EXTRA_CROSSING_EDGE, HostSessionService.crossingEdge)
+
+        setContentView(buildTransparentOverlayUi(targetName, crossingEdge))
         setupPointerCapture()
-        startNetworkLoop(targetIp, targetPort)
+
+        HostSessionService.onRemoteReturnRequested = {
+            exitToHost()
+        }
     }
 
-    private fun buildUi(targetName: String, targetIp: String): View {
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.parseColor("#0F1115"))
-            setPadding(36, 48, 36, 36)
-        }
-
-        val topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-
-        val infoCol = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-
-        statusText = TextView(this).apply {
-            text = "正在连接 $targetName ($targetIp)..."
-            setTextColor(Color.WHITE)
-            textSize = 18f
-        }
-        rttText = TextView(this).apply {
-            text = "延迟: -- ms"
-            setTextColor(Color.parseColor("#8AB4F8"))
-            textSize = 14f
-        }
-        infoCol.addView(statusText)
-        infoCol.addView(rttText)
-        topBar.addView(infoCol)
-
-        val clipBtn = Button(this).apply {
-            text = "发剪贴板"
-            isFocusable = false
-            setOnClickListener { sendLocalClipboard() }
-        }
-        val releaseBtn = Button(this).apply {
-            text = "释放光标"
-            isFocusable = false
-            setOnClickListener { releaseCaptureSafely() }
-        }
-        val exitBtn = Button(this).apply {
-            text = "断开退出"
-            isFocusable = false
-            setOnClickListener { finish() }
-        }
-        topBar.addView(clipBtn)
-        topBar.addView(releaseBtn)
-        topBar.addView(exitBtn)
-        root.addView(topBar)
-
-        val padContainer = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.CENTER
-            setBackgroundColor(Color.parseColor("#181C24"))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                0,
-                1f
-            ).apply { topMargin = 28 }
+    private fun buildTransparentOverlayUi(targetName: String, crossingEdge: Byte): View {
+        val density = resources.displayMetrics.density
+        val root = FrameLayout(this).apply {
+            setBackgroundColor(Color.TRANSPARENT)
             isFocusable = true
             isFocusableInTouchMode = true
         }
 
-        captureStateText = TextView(this).apply {
-            text = "点击此区域接管蓝牙键鼠\n直接盯着另一台平板大屏操作\n\n退出快捷键：Ctrl + Alt + Q"
-            setTextColor(Color.parseColor("#D0D7E2"))
-            textSize = 20f
-            gravity = Gravity.CENTER
-            setPadding(40, 40, 40, 40)
+        // Subtle 3dp edge glow bar on the crossed side (does not block screen content)
+        val edgeGlow = View(this).apply {
+            setBackgroundColor(Color.parseColor("#884D9EFF"))
+            layoutParams = FrameLayout.LayoutParams(
+                maxOf(6, (3f * density).toInt()),
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                if (crossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
+            )
         }
-        padContainer.addView(captureStateText)
-        capturePad = padContainer
-        root.addView(padContainer)
+        root.addView(edgeGlow)
 
+        // Compact floating pill that fades softly after 1.8s so reading/video stays clean
+        val pillBg = GradientDrawable().apply {
+            setColor(Color.parseColor("#B8141820"))
+            cornerRadius = 20f * density
+        }
+        pillHint = TextView(this).apply {
+            text = "正在直控 $targetName · 往回划 / 点屏幕 / Ctrl+Alt+Q 切回"
+            setTextColor(Color.parseColor("#E6EDF3"))
+            textSize = 12f
+            background = pillBg
+            val padH = (14f * density).toInt()
+            val padV = (6f * density).toInt()
+            setPadding(padH, padV, padH, padV)
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                topMargin = (14f * density).toInt()
+            }
+        }
+        root.addView(pillHint)
+        pillHint.postDelayed({
+            if (!exiting) {
+                pillHint.animate().alpha(0.18f).setDuration(400L).start()
+            }
+        }, 1800L)
+
+        capturePad = root
         return root
     }
 
     private fun setupPointerCapture() {
-        capturePad.setOnClickListener {
-            capturePad.requestFocus()
-            capturePad.requestPointerCapture()
+        // Finger touch on the host tablet immediately returns control to the host
+        capturePad.setOnTouchListener { _, event ->
+            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
+                val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+                if (tool == MotionEvent.TOOL_TYPE_FINGER || tool == MotionEvent.TOOL_TYPE_STYLUS) {
+                    exitToHost()
+                    return@setOnTouchListener true
+                }
+                // Mouse click before capture acquired: request capture
+                capturePad.requestFocus()
+                capturePad.requestPointerCapture()
+            }
+            true
         }
 
         capturePad.setOnCapturedPointerListener { _, event ->
@@ -169,31 +140,34 @@ class HostControlActivity : AppCompatActivity() {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus && connected.get()) {
+        if (exiting) return
+        if (hasFocus) {
             capturePad.requestFocus()
             capturePad.requestPointerCapture()
+        } else if (everCaptured) {
+            exitToHost()
         }
-        updateCaptureHint(capturePad.hasPointerCapture())
     }
 
     override fun onPointerCaptureChanged(hasCapture: Boolean) {
         super.onPointerCaptureChanged(hasCapture)
-        updateCaptureHint(hasCapture)
-        if (!hasCapture) {
+        if (hasCapture) {
+            everCaptured = true
+        } else if (!exiting && everCaptured) {
             sendReleaseAll()
+            exitToHost()
         }
     }
 
-    private fun updateCaptureHint(captured: Boolean) {
-        captureStateText.text = if (captured) {
-            "已接管蓝牙键鼠（直控另一台平板中）\n\n直接看另一台平板大屏操作即可\n按 Ctrl + Alt + Q 切回本机"
-        } else {
-            "光标已释放（当前控制本机）\n\n点击这里再次接管并控制另一台平板\n退出快捷键：Ctrl + Alt + Q"
+    override fun onPause() {
+        super.onPause()
+        if (!exiting) {
+            exitToHost()
         }
     }
 
     private fun handleCapturedPointer(event: MotionEvent) {
-        if (!connected.get()) return
+        if (exiting || !HostSessionService.isConnected) return
         val buttons = mapButtons(event.buttonState)
 
         when (event.actionMasked) {
@@ -242,9 +216,7 @@ class HostControlActivity : AppCompatActivity() {
         }
     }
 
-    private fun consumeResidual(value: Float): Int {
-        return truncate(value).toInt().coerceIn(-127, 127)
-    }
+    private fun consumeResidual(value: Float): Int = truncate(value).toInt().coerceIn(-127, 127)
 
     private fun mapButtons(buttonState: Int): Int {
         var mask = 0
@@ -257,29 +229,22 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (!connected.get()) return super.dispatchKeyEvent(event)
+        if (exiting || !HostSessionService.isConnected) return super.dispatchKeyEvent(event)
 
-        // Keep hardware volume keys local
         if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
             event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
         ) {
             return super.dispatchKeyEvent(event)
         }
 
-        // Escape shortcut: Ctrl + Alt + Q releases pointer capture and exits control mode
+        // Escape shortcut: Ctrl + Alt + Q returns immediately to host
         if (event.action == KeyEvent.ACTION_DOWN &&
             event.keyCode == KeyEvent.KEYCODE_Q &&
             event.isCtrlPressed &&
             event.isAltPressed
         ) {
-            releaseCaptureSafely()
-            finish()
+            exitToHost()
             return true
-        }
-
-        // Only forward keys while actively capturing or when focus is on control pad
-        if (!capturePad.hasPointerCapture() && !capturePad.hasFocus()) {
-            return super.dispatchKeyEvent(event)
         }
 
         val isDown = event.action == KeyEvent.ACTION_DOWN
@@ -292,14 +257,14 @@ class HostControlActivity : AppCompatActivity() {
 
         val report = keyboardState.onKey(event.keyCode, isDown)
         if (report != null) {
-            sendQueue.offer(PadLinkProtocol.Frame(PadLinkProtocol.MSG_KEYBOARD, report))
+            HostSessionService.sendFrame(PadLinkProtocol.MSG_KEYBOARD, report)
         }
         return true
     }
 
     private fun enqueueMouse(buttons: Int, dx: Int, dy: Int, vscroll: Int, hscroll: Int) {
         val report = PadLinkProtocol.encodeMouseReport(buttons, dx, dy, vscroll, hscroll)
-        sendQueue.offer(PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, report))
+        HostSessionService.sendFrame(PadLinkProtocol.MSG_MOUSE, report)
     }
 
     private fun sendReleaseAll() {
@@ -309,147 +274,46 @@ class HostControlActivity : AppCompatActivity() {
         residualVScroll = 0f
         residualHScroll = 0f
         val emptyKb = keyboardState.reset()
-        sendQueue.offer(PadLinkProtocol.Frame(PadLinkProtocol.MSG_KEYBOARD, emptyKb))
-        sendQueue.offer(PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.EMPTY_MOUSE_REPORT))
-        sendQueue.offer(PadLinkProtocol.Frame(PadLinkProtocol.MSG_RELEASE_ALL, ByteArray(0)))
+        HostSessionService.sendFrame(PadLinkProtocol.MSG_KEYBOARD, emptyKb)
+        HostSessionService.sendFrame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.EMPTY_MOUSE_REPORT)
+        HostSessionService.sendFrame(PadLinkProtocol.MSG_RELEASE_ALL, ByteArray(0))
     }
 
-    private fun releaseCaptureSafely() {
+    private fun exitToHost() {
+        if (exiting) return
+        exiting = true
+        HostSessionService.onRemoteReturnRequested = null
         sendReleaseAll()
-        if (capturePad.hasPointerCapture()) {
-            capturePad.releasePointerCapture()
-        }
-        updateCaptureHint(false)
-    }
-
-    private fun sendLocalClipboard() {
-        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-        val text = cm.primaryClip?.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
-        if (text.isEmpty()) {
-            Toast.makeText(this, "本机剪贴板为空", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val bytes = text.toByteArray(StandardCharsets.UTF_8)
-        if (bytes.size > PadLinkProtocol.MAX_PAYLOAD_SIZE) {
-            Toast.makeText(this, "剪贴板文本超过 64KB", Toast.LENGTH_SHORT).show()
-            return
-        }
-        sendQueue.offer(PadLinkProtocol.Frame(PadLinkProtocol.MSG_CLIPBOARD, bytes))
-        Toast.makeText(this, "已发送剪贴板到另一台平板", Toast.LENGTH_SHORT).show()
-    }
-
-    private fun startNetworkLoop(ip: String, port: Int) {
-        Thread({
-            try {
-                val s = Socket()
-                s.tcpNoDelay = true
-                s.connect(InetSocketAddress(ip, port), 4000)
-                socket = s
-                connected.set(true)
-
-                val out = DataOutputStream(BufferedOutputStream(s.getOutputStream(), 1024))
-                val input = DataInputStream(BufferedInputStream(s.getInputStream(), 1024))
-
-                runOnUiThread {
-                    statusText.text = "已直连 $ip:$port"
-                    capturePad.requestFocus()
-                    capturePad.requestPointerCapture()
-                }
-
-                // Reader thread for PONG & remote clipboard
-                val reader = Thread({
-                    try {
-                        while (running.get() && !s.isClosed) {
-                            val frame = PadLinkProtocol.readFrame(input)
-                            when (frame.type) {
-                                PadLinkProtocol.MSG_PONG -> {
-                                    if (frame.payload.size == 8) {
-                                        val sentNs = PadLinkProtocol.decodeLong(frame.payload)
-                                        val rttMs = (System.nanoTime() - sentNs) / 1_000_000.0
-                                        runOnUiThread {
-                                            rttText.text = String.format(Locale.US, "往返延迟: %.1f ms", rttMs)
-                                        }
-                                    }
-                                }
-                                PadLinkProtocol.MSG_CLIPBOARD -> {
-                                    val remoteText = String(frame.payload, StandardCharsets.UTF_8)
-                                    runOnUiThread {
-                                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("PadLink", remoteText))
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: Throwable) {
-                        // connection closed
-                    } finally {
-                        connected.set(false)
-                        if (running.get()) {
-                            runOnUiThread {
-                                statusText.text = "连接已断开"
-                                Toast.makeText(this, "与被控平板连接已断开", Toast.LENGTH_SHORT).show()
-                            }
-                        }
-                    }
-                }, "PadLink-HostReader").apply {
-                    isDaemon = true
-                    start()
-                }
-
-                // Ping ticker every 2 seconds
-                val pinger = Thread({
-                    try {
-                        while (running.get() && connected.get()) {
-                            sendQueue.offer(
-                                PadLinkProtocol.Frame(
-                                    PadLinkProtocol.MSG_PING,
-                                    PadLinkProtocol.encodeLong(System.nanoTime())
-                                )
-                            )
-                            Thread.sleep(2000)
-                        }
-                    } catch (_: InterruptedException) {
-                        // stop
-                    }
-                }, "PadLink-Pinger").apply {
-                    isDaemon = true
-                    start()
-                }
-
-                // Writer loop
-                while (running.get() && connected.get()) {
-                    val frame = sendQueue.take()
-                    PadLinkProtocol.writeFrame(out, frame.type, frame.payload)
-                }
-
-                pinger.interrupt()
-                reader.interrupt()
-            } catch (e: Throwable) {
-                connected.set(false)
-                if (running.get()) {
-                    runOnUiThread {
-                        statusText.text = "连接失败：${e.message}"
-                        Toast.makeText(this, "连接失败，请确认另一台已开启被控端", Toast.LENGTH_LONG).show()
-                    }
-                }
-            } finally {
-                runCatching { socket?.close() }
-            }
-        }, "PadLink-HostNet").apply {
-            isDaemon = true
-            start()
-        }
-    }
-
-    override fun onDestroy() {
-        running.set(false)
-        connected.set(false)
         runCatching {
             if (::capturePad.isInitialized && capturePad.hasPointerCapture()) {
                 capturePad.releasePointerCapture()
             }
         }
-        runCatching { socket?.close() }
+        HostSessionService.instance?.onCaptureExited()
+        finishSilently()
+    }
+
+    private fun finishSilently() {
+        finish()
+        disableTransitions()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun disableTransitions() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            overrideActivityTransition(OVERRIDE_TRANSITION_OPEN, 0, 0)
+            overrideActivityTransition(OVERRIDE_TRANSITION_CLOSE, 0, 0)
+        } else {
+            overridePendingTransition(0, 0)
+        }
+    }
+
+    override fun onDestroy() {
+        if (!exiting) {
+            exiting = true
+            HostSessionService.onRemoteReturnRequested = null
+            HostSessionService.instance?.onCaptureExited()
+        }
         super.onDestroy()
     }
 }
