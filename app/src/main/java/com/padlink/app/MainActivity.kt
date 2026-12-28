@@ -147,7 +147,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v2.0 双平板无缝键鼠"
+            text = "PadLink v2.1 双平板无缝键鼠"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
@@ -324,11 +324,11 @@ class MainActivity : AppCompatActivity() {
         root.addView(receiverCard)
 
         root.addView(TextView(this).apply {
-            text = "无缝跨屏用法（像苹果通用控制）：\n" +
-                "1. 两台都开启「悬浮窗权限」，同连 5GHz Wi-Fi 或热点。\n" +
+            text = "无缝跨屏用法（零投屏、纯键鼠直控）：\n" +
+                "1. 两台都开启「悬浮窗权限」（主控边缘划屏 + 被控防 ColorOS 后台冻结），同连 5GHz Wi-Fi 或热点。\n" +
                 "2. 被控端启动后展示二维码 → 主控端点「扫码直连」秒连。\n" +
-                "3. 主控平板直接回桌面正常用你的 App，鼠标划向边缘自动穿到另一台，往回一划自动回来（完全不黑屏）。\n" +
-                "4. 随时也可以直接手指点一下主控屏幕，或按 Ctrl + Alt + Q 秒切回本机。"
+                "3. 主控平板直接回桌面正常用你的 App，鼠标划向边缘自动对齐高度穿到另一台（四角防误触、拖拽不误跳、完全不黑屏）。\n" +
+                "4. 往回划边 / 手指点主控屏 / Ctrl+Alt+Q（或 Space）秒切回；远控时按 Ctrl+Alt+V 一键推送剪贴板。"
             textSize = 13f
             setTextColor(Color.parseColor("#7D8590"))
             setPadding(8, 20, 8, 0)

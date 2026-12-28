@@ -3,77 +3,137 @@ package com.padlink.app.ui
 import android.content.Context
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Point
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.provider.Settings
+import android.view.Display
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
 import android.view.WindowManager
+import com.padlink.app.protocol.InputDeviceFilter
 import com.padlink.app.protocol.PadLinkProtocol
+
+data class EdgeStripBounds(
+    val topY: Int,
+    val height: Int
+)
 
 /**
  * Thin completely transparent edge strip using TYPE_APPLICATION_OVERLAY.
- * Does not steal focus or block normal interaction; listens only to mouse/trackpad hover
- * when the pointer hits the physical screen boundary.
+ * - Excludes top & bottom corner deadzones so corner buttons/gestures are never intercepted
+ *   and never trigger accidental edge crossing.
+ * - Blocks triggering while any mouse button is held (drag protection).
+ * - Reports normalized vertical crossing position (yRatio in 0..1) for smooth cursor entry alignment.
  */
 class EdgeTriggerOverlay(
     private val context: Context,
-    private val onHoverStateChanged: (inEdge: Boolean) -> Unit
+    private val onHoverStateChanged: (inEdge: Boolean, yRatio: Float) -> Unit
 ) {
+    companion object {
+        private const val STRIP_WIDTH_DP = 4f
+        private const val CORNER_DEADZONE_DP = 72f
+
+        /**
+         * Pure geometry helper: excludes top & bottom corners (clamped to <= 20% height each)
+         * so corner UI elements (close buttons, quick settings, navigation corners) stay untouched.
+         */
+        fun computeStripBounds(screenHeightPx: Int, desiredDeadzonePx: Int): EdgeStripBounds {
+            val h = screenHeightPx.coerceAtLeast(1)
+            val maxDeadzone = (h * 0.20f).toInt()
+            val dead = desiredDeadzonePx.coerceIn(0, maxDeadzone)
+            val stripHeight = (h - 2 * dead).coerceAtLeast(1)
+            return EdgeStripBounds(topY = dead, height = stripHeight)
+        }
+
+        /**
+         * Pure helper converting local strip Y into normalized [0f, 1f] screen height ratio.
+         */
+        fun computeYRatio(localY: Float, stripTopY: Int, screenHeightPx: Int): Float {
+            val h = screenHeightPx.coerceAtLeast(1).toFloat()
+            val screenY = stripTopY + localY
+            return (screenY / h).coerceIn(0f, 1f)
+        }
+
+        /**
+         * Resilient 3-tier screen size lookup safe from non-visual Service contexts across OEMs.
+         */
+        @Suppress("DEPRECATION")
+        fun getScreenSize(context: Context): Pair<Int, Int> {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                val bounds = runCatching {
+                    val wm = context.getSystemService(Context.WINDOW_SERVICE) as? WindowManager
+                    wm?.maximumWindowMetrics?.bounds
+                }.getOrNull()
+                if (bounds != null && bounds.width() > 0 && bounds.height() > 0) {
+                    return bounds.width() to bounds.height()
+                }
+            }
+
+            val realSize = runCatching {
+                val dm = context.getSystemService(Context.DISPLAY_SERVICE) as? DisplayManager
+                val display = dm?.getDisplay(Display.DEFAULT_DISPLAY)
+                if (display != null) {
+                    val pt = Point()
+                    display.getRealSize(pt)
+                    if (pt.x > 0 && pt.y > 0) pt.x to pt.y else null
+                } else {
+                    null
+                }
+            }.getOrNull()
+            if (realSize != null) return realSize
+
+            val metrics = context.resources.displayMetrics
+            return metrics.widthPixels.coerceAtLeast(320) to metrics.heightPixels.coerceAtLeast(240)
+        }
+    }
+
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var stripView: View? = null
     private var currentEdge: Byte = PadLinkProtocol.EDGE_RIGHT
+    private var currentBounds = EdgeStripBounds(0, 1)
+    private var currentScreenHeight = 1
 
     fun isAttached(): Boolean = stripView != null
 
     fun show(edge: Byte): Boolean {
         if (!Settings.canDrawOverlays(context)) return false
-        if (stripView != null && currentEdge == edge) return true
+        if (stripView != null && currentEdge == edge) {
+            refreshGeometry()
+            return true
+        }
         hide()
 
         currentEdge = edge
-        val density = context.resources.displayMetrics.density
-        val widthPx = maxOf(10, (6f * density).toInt())
+        val params = buildLayoutParams(edge)
 
         val view = View(context).apply {
             setBackgroundColor(Color.TRANSPARENT)
             setOnHoverListener { _, event ->
                 val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
-                if (tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER) {
+                if (!InputDeviceFilter.isAllowedMouseEvent(event.source, tool)) {
+                    return@setOnHoverListener false
+                }
+                // Host-side drag protection: holding any mouse button never crosses edges
+                if (event.buttonState != 0) {
+                    onHoverStateChanged(false, 0.5f)
                     return@setOnHoverListener false
                 }
                 when (event.actionMasked) {
                     MotionEvent.ACTION_HOVER_ENTER,
                     MotionEvent.ACTION_HOVER_MOVE -> {
-                        onHoverStateChanged(true)
+                        val yRatio = computeYRatio(event.y, currentBounds.topY, currentScreenHeight)
+                        onHoverStateChanged(true, yRatio)
                         true
                     }
                     MotionEvent.ACTION_HOVER_EXIT -> {
-                        onHoverStateChanged(false)
+                        onHoverStateChanged(false, 0.5f)
                         true
                     }
                     else -> false
                 }
             }
-        }
-
-        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-        } else {
-            @Suppress("DEPRECATION")
-            WindowManager.LayoutParams.TYPE_PHONE
-        }
-
-        val params = WindowManager.LayoutParams(
-            widthPx,
-            WindowManager.LayoutParams.MATCH_PARENT,
-            type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or if (edge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
         }
 
         return runCatching {
@@ -83,10 +143,45 @@ class EdgeTriggerOverlay(
         }.getOrDefault(false)
     }
 
+    fun refreshGeometry() {
+        val v = stripView ?: return
+        val params = buildLayoutParams(currentEdge)
+        runCatching { windowManager.updateViewLayout(v, params) }
+    }
+
     fun hide() {
         val v = stripView ?: return
         stripView = null
         runCatching { windowManager.removeViewImmediate(v) }
-        onHoverStateChanged(false)
+        onHoverStateChanged(false, 0.5f)
+    }
+
+    private fun buildLayoutParams(edge: Byte): WindowManager.LayoutParams {
+        val density = context.resources.displayMetrics.density
+        val widthPx = maxOf(8, (STRIP_WIDTH_DP * density).toInt())
+        val deadzonePx = (CORNER_DEADZONE_DP * density).toInt()
+        val (_, screenH) = getScreenSize(context)
+        currentScreenHeight = screenH
+        currentBounds = computeStripBounds(screenH, deadzonePx)
+
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+
+        return WindowManager.LayoutParams(
+            widthPx,
+            currentBounds.height,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or if (edge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
+            y = currentBounds.topY
+        }
     }
 }

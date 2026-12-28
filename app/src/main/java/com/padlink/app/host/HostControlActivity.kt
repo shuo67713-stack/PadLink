@@ -1,9 +1,13 @@
 package com.padlink.app.host
 
+import android.content.Context
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
+import android.hardware.input.InputManager
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -13,16 +17,21 @@ import android.widget.FrameLayout
 import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.padlink.app.protocol.HidKeyboardState
+import com.padlink.app.protocol.InputDeviceFilter
 import com.padlink.app.protocol.PadLinkProtocol
 import kotlin.math.truncate
 
 /**
- * 100% transparent, zero-animation pointer-capture Activity.
- * Underlying apps on the host tablet remain completely visible (just like Apple Universal Control).
- * Returns instantly to host when:
- *   1) Mouse swipes back across receiver's return edge (MSG_RETURN_HOST)
- *   2) User presses Ctrl + Alt + Q
- *   3) User taps the host touchscreen with a finger
+ * 100% transparent, zero-animation pointer-capture Activity (zero screen sharing).
+ * Underlying apps on the host tablet remain completely visible (like Apple Universal Control).
+ * - Intercepts physical keyboard via root view dispatchKeyEventPreIme so host IME cannot eat keys.
+ * - Accepts standard & multi-mode Bluetooth mice/touchpads via InputDeviceFilter.
+ * - Watches InputManager for hardware unplug/disconnect to prevent stuck keys or dragged buttons.
+ * - Returns instantly to host on:
+ *     1) Swiping back across receiver's return edge (MSG_RETURN_HOST)
+ *     2) Ctrl + Alt + Q or Ctrl + Alt + Space
+ *     3) Tapping the host touchscreen with a finger or stylus
+ * - Ctrl + Alt + V pushes host clipboard directly to the remote tablet without leaving control mode.
  */
 class HostControlActivity : AppCompatActivity() {
 
@@ -31,9 +40,12 @@ class HostControlActivity : AppCompatActivity() {
         const val EXTRA_CROSSING_EDGE = "crossing_edge"
     }
 
-    private lateinit var capturePad: FrameLayout
+    private lateinit var capturePad: CaptureRootView
     private lateinit var pillHint: TextView
+    private var defaultHintText: String = ""
 
+    private var inputManager: InputManager? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val keyboardState = HidKeyboardState()
     private var residualDx = 0f
     private var residualDy = 0f
@@ -43,10 +55,34 @@ class HostControlActivity : AppCompatActivity() {
     private var exiting = false
     private var everCaptured = false
 
+    private val inputDeviceListener = object : InputManager.InputDeviceListener {
+        override fun onInputDeviceAdded(deviceId: Int) = Unit
+        override fun onInputDeviceChanged(deviceId: Int) = Unit
+        override fun onInputDeviceRemoved(deviceId: Int) {
+            if (!exiting && HostSessionService.isConnected) {
+                sendReleaseAll()
+            }
+        }
+    }
+
+    /**
+     * Root view that catches hardware key events in dispatchKeyEventPreIme before host IMEs
+     * (Sogou/Gboard/ColorOS IME) can intercept or compose physical Bluetooth keyboard input.
+     */
+    private inner class CaptureRootView(context: Context) : FrameLayout(context) {
+        override fun onCheckIsTextEditor(): Boolean = false
+
+        override fun dispatchKeyEventPreIme(event: KeyEvent): Boolean {
+            if (handleHardwareKeyEvent(event)) return true
+            return super.dispatchKeyEventPreIme(event)
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         disableTransitions()
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        window.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_ALWAYS_HIDDEN)
 
         if (!HostSessionService.isConnected) {
             finishSilently()
@@ -60,6 +96,9 @@ class HostControlActivity : AppCompatActivity() {
         setContentView(buildTransparentOverlayUi(targetName, crossingEdge))
         setupPointerCapture()
 
+        inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
+        inputManager?.registerInputDeviceListener(inputDeviceListener, mainHandler)
+
         HostSessionService.onRemoteReturnRequested = {
             exitToHost()
         }
@@ -67,7 +106,7 @@ class HostControlActivity : AppCompatActivity() {
 
     private fun buildTransparentOverlayUi(targetName: String, crossingEdge: Byte): View {
         val density = resources.displayMetrics.density
-        val root = FrameLayout(this).apply {
+        val root = CaptureRootView(this).apply {
             setBackgroundColor(Color.TRANSPARENT)
             isFocusable = true
             isFocusableInTouchMode = true
@@ -89,8 +128,9 @@ class HostControlActivity : AppCompatActivity() {
             setColor(Color.parseColor("#B8141820"))
             cornerRadius = 20f * density
         }
+        defaultHintText = "正在直控 $targetName · 往回划 / 点屏 / Ctrl+Alt+Q 切回 · Ctrl+Alt+V 发剪贴板"
         pillHint = TextView(this).apply {
-            text = "正在直控 $targetName · 往回划 / 点屏幕 / Ctrl+Alt+Q 切回"
+            text = defaultHintText
             setTextColor(Color.parseColor("#E6EDF3"))
             textSize = 12f
             background = pillBg
@@ -106,22 +146,41 @@ class HostControlActivity : AppCompatActivity() {
             }
         }
         root.addView(pillHint)
-        pillHint.postDelayed({
-            if (!exiting) {
-                pillHint.animate().alpha(0.18f).setDuration(400L).start()
-            }
-        }, 1800L)
+        schedulePillFade()
 
         capturePad = root
         return root
     }
 
+    private fun schedulePillFade() {
+        pillHint.animate().cancel()
+        pillHint.alpha = 1f
+        pillHint.postDelayed({
+            if (!exiting) {
+                pillHint.animate().alpha(0.16f).setDuration(400L).start()
+            }
+        }, 1800L)
+    }
+
+    private fun flashPillMessage(msg: String) {
+        if (!::pillHint.isInitialized || exiting) return
+        pillHint.text = msg
+        pillHint.animate().cancel()
+        pillHint.alpha = 1f
+        pillHint.postDelayed({
+            if (!exiting) {
+                pillHint.text = defaultHintText
+                pillHint.animate().alpha(0.16f).setDuration(400L).start()
+            }
+        }, 1400L)
+    }
+
     private fun setupPointerCapture() {
-        // Finger touch on the host tablet immediately returns control to the host
+        // Finger or stylus touch on the host touchscreen immediately returns control to the host
         capturePad.setOnTouchListener { _, event ->
             if (event.actionMasked == MotionEvent.ACTION_DOWN) {
                 val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
-                if (tool == MotionEvent.TOOL_TYPE_FINGER || tool == MotionEvent.TOOL_TYPE_STYLUS) {
+                if (InputDeviceFilter.isTouchscreenOrStylusExit(event.source, tool)) {
                     exitToHost()
                     return@setOnTouchListener true
                 }
@@ -168,6 +227,17 @@ class HostControlActivity : AppCompatActivity() {
 
     private fun handleCapturedPointer(event: MotionEvent) {
         if (exiting || !HostSessionService.isConnected) return
+        val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+        if (!InputDeviceFilter.isAllowedMouseEvent(event.source, tool)) return
+
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            if (lastButtons != 0) {
+                lastButtons = 0
+                enqueueMouse(0, 0, 0, 0, 0)
+            }
+            return
+        }
+
         val buttons = mapButtons(event.buttonState)
 
         when (event.actionMasked) {
@@ -182,15 +252,17 @@ class HostControlActivity : AppCompatActivity() {
             MotionEvent.ACTION_BUTTON_RELEASE,
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_UP -> {
-                lastButtons = buttons
-                enqueueMouse(buttons, 0, 0, 0, 0)
+                if (buttons != lastButtons) {
+                    lastButtons = buttons
+                    enqueueMouse(buttons, 0, 0, 0, 0)
+                }
             }
 
             MotionEvent.ACTION_SCROLL -> {
                 residualVScroll += event.getAxisValue(MotionEvent.AXIS_VSCROLL)
                 residualHScroll += event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                val v = consumeResidual(residualVScroll).also { residualVScroll -= it }
-                val h = consumeResidual(residualHScroll).also { residualHScroll -= it }
+                val v = consumeScrollResidual(residualVScroll).also { residualVScroll -= it }
+                val h = consumeScrollResidual(residualHScroll).also { residualHScroll -= it }
                 if (v != 0 || h != 0) {
                     enqueueMouse(lastButtons, 0, 0, v, h)
                 }
@@ -199,24 +271,19 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     private fun flushPointerDelta(buttons: Int) {
+        val buttonsChanged = buttons != lastButtons
         lastButtons = buttons
-        var dxTotal = truncate(residualDx).toInt()
-        var dyTotal = truncate(residualDy).toInt()
-        residualDx -= dxTotal
-        residualDy -= dyTotal
 
-        if (dxTotal == 0 && dyTotal == 0) return
+        val dx = truncate(residualDx).toInt().coerceIn(-32767, 32767)
+        val dy = truncate(residualDy).toInt().coerceIn(-32767, 32767)
+        residualDx -= dx
+        residualDy -= dy
 
-        while (dxTotal != 0 || dyTotal != 0) {
-            val stepX = dxTotal.coerceIn(-127, 127)
-            val stepY = dyTotal.coerceIn(-127, 127)
-            enqueueMouse(buttons, stepX, stepY, 0, 0)
-            dxTotal -= stepX
-            dyTotal -= stepY
-        }
+        if (dx == 0 && dy == 0 && !buttonsChanged) return
+        enqueueMouse(buttons, dx, dy, 0, 0)
     }
 
-    private fun consumeResidual(value: Float): Int = truncate(value).toInt().coerceIn(-127, 127)
+    private fun consumeScrollResidual(value: Float): Int = truncate(value).toInt().coerceIn(-127, 127)
 
     private fun mapButtons(buttonState: Int): Int {
         var mask = 0
@@ -229,21 +296,35 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-        if (exiting || !HostSessionService.isConnected) return super.dispatchKeyEvent(event)
+        if (handleHardwareKeyEvent(event)) return true
+        return super.dispatchKeyEvent(event)
+    }
 
-        if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP ||
-            event.keyCode == KeyEvent.KEYCODE_VOLUME_DOWN
-        ) {
-            return super.dispatchKeyEvent(event)
+    private fun handleHardwareKeyEvent(event: KeyEvent): Boolean {
+        if (exiting || !HostSessionService.isConnected) return false
+        if (InputDeviceFilter.isLocalSystemPassthroughKey(event.keyCode)) {
+            return false
         }
 
-        // Escape shortcut: Ctrl + Alt + Q returns immediately to host
+        // Escape shortcuts: Ctrl + Alt + Q or Ctrl + Alt + Space returns immediately to host
         if (event.action == KeyEvent.ACTION_DOWN &&
-            event.keyCode == KeyEvent.KEYCODE_Q &&
             event.isCtrlPressed &&
-            event.isAltPressed
+            event.isAltPressed &&
+            (event.keyCode == KeyEvent.KEYCODE_Q || event.keyCode == KeyEvent.KEYCODE_SPACE)
         ) {
             exitToHost()
+            return true
+        }
+
+        // Quick clipboard sync: Ctrl + Alt + V pushes host clipboard directly to receiver
+        if (event.action == KeyEvent.ACTION_DOWN &&
+            event.repeatCount == 0 &&
+            event.isCtrlPressed &&
+            event.isAltPressed &&
+            event.keyCode == KeyEvent.KEYCODE_V
+        ) {
+            val sent = HostSessionService.sendLocalClipboard(this)
+            flashPillMessage(if (sent) "已同步本机剪贴板到另一台" else "本机剪贴板为空")
             return true
         }
 
@@ -309,6 +390,7 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        runCatching { inputManager?.unregisterInputDeviceListener(inputDeviceListener) }
         if (!exiting) {
             exiting = true
             HostSessionService.onRemoteReturnRequested = null

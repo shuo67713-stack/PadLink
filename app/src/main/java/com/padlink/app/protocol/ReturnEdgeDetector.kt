@@ -3,6 +3,7 @@ package com.padlink.app.protocol
 /**
  * Pure state machine deciding when mouse movement against the receiver's return edge
  * should seamlessly hand control back to the host tablet.
+ * Includes cooldown guard and drag protection (never crosses while any mouse button is held).
  */
 class ReturnEdgeDetector(
     private val cooldownMs: Long = 400L,
@@ -30,11 +31,16 @@ class ReturnEdgeDetector(
     }
 
     /**
-     * Feed signed horizontal mouse delta from a 5-byte HID mouse report.
-     * Returns true once when the user intentionally pushes across the return edge.
+     * Feed signed horizontal mouse delta and active button mask from a HID mouse report.
+     * Returns true once when the user intentionally pushes across the return edge while not dragging.
      */
-    fun onMouseDeltaX(dx: Int, nowMs: Long): Boolean {
+    fun onMouseDeltaX(dx: Int, buttonsDown: Int = 0, nowMs: Long): Boolean {
         if (triggered || !atEdge) return false
+        if (buttonsDown != 0) {
+            // Drag protection: holding any mouse button never triggers edge return
+            pushAccum = 0
+            return false
+        }
         if (nowMs - enteredAtMs < cooldownMs) {
             pushAccum = 0
             return false

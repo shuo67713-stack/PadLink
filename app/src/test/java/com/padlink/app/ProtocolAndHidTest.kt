@@ -1,12 +1,16 @@
 package com.padlink.app
 
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
 import com.padlink.app.net.LanDiscovery
 import com.padlink.app.net.QrPairing
 import com.padlink.app.protocol.HidKeyMapper
 import com.padlink.app.protocol.HidKeyboardState
+import com.padlink.app.protocol.InputDeviceFilter
 import com.padlink.app.protocol.PadLinkProtocol
 import com.padlink.app.protocol.ReturnEdgeDetector
+import com.padlink.app.ui.EdgeTriggerOverlay
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -47,15 +51,83 @@ class ProtocolAndHidTest {
     }
 
     @Test
-    fun uhidInput2LayoutMatchesLinuxKernelHeader() {
-        val report = PadLinkProtocol.encodeMouseReport(buttons = 1, dx = 12, dy = -7, vscroll = 1, hscroll = 0)
-        val req = PadLinkProtocol.buildUhidInput2Req(report, ByteOrder.LITTLE_ENDIAN)
+    fun uhidInput2AndControlRepliesMatchLinuxKernelHeader() {
+        val report = PadLinkProtocol.encodeMouseReport(
+            buttons = 0x09,
+            dx = -1420,
+            dy = 9876,
+            vscroll = 2,
+            hscroll = -1
+        )
+        assertEquals(PadLinkProtocol.MOUSE_REPORT_SIZE, report.size)
+        assertEquals(0x09, PadLinkProtocol.decodeMouseButtons(report))
+        assertEquals(-1420, PadLinkProtocol.decodeMouseDx(report))
+        assertEquals(9876, PadLinkProtocol.decodeMouseDy(report))
 
-        assertEquals(6 + 5, req.size)
+        val req = PadLinkProtocol.buildUhidInput2Req(report, ByteOrder.LITTLE_ENDIAN)
+        assertEquals(6 + 7, req.size)
         val buf = ByteBuffer.wrap(req).order(ByteOrder.LITTLE_ENDIAN)
         assertEquals(PadLinkProtocol.UHID_INPUT2, buf.getInt(0))
-        assertEquals(5.toShort(), buf.getShort(4))
+        assertEquals(7.toShort(), buf.getShort(4))
         assertArrayEquals(report, req.copyOfRange(6, req.size))
+
+        val destroy = PadLinkProtocol.buildUhidDestroyReq(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(4, destroy.size)
+        assertEquals(PadLinkProtocol.UHID_DESTROY, ByteBuffer.wrap(destroy).order(ByteOrder.LITTLE_ENDIAN).getInt(0))
+
+        val getReply = PadLinkProtocol.buildUhidGetReportReply(reqId = 42, byteOrder = ByteOrder.LITTLE_ENDIAN)
+        assertEquals(12, getReply.size)
+        val gBuf = ByteBuffer.wrap(getReply).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(PadLinkProtocol.UHID_GET_REPORT_REPLY, gBuf.getInt(0))
+        assertEquals(42, gBuf.getInt(4))
+        assertEquals(PadLinkProtocol.UHID_ERR_IO, gBuf.getShort(8))
+        assertEquals(0.toShort(), gBuf.getShort(10))
+
+        val setReply = PadLinkProtocol.buildUhidSetReportReply(reqId = 99, err = 0.toShort(), byteOrder = ByteOrder.LITTLE_ENDIAN)
+        assertEquals(10, setReply.size)
+        val sBuf = ByteBuffer.wrap(setReply).order(ByteOrder.LITTLE_ENDIAN)
+        assertEquals(PadLinkProtocol.UHID_SET_REPORT_REPLY, sBuf.getInt(0))
+        assertEquals(99, sBuf.getInt(4))
+        assertEquals(0.toShort(), sBuf.getShort(8))
+    }
+
+    @Test
+    fun snapReportsClampToNearestCornerAndJumpExactly() {
+        // Left-top quadrant (entryX=30, entryY=400 on 3000x2000) -> clamp (-32767,-32767), jump (+30,+400)
+        val (cornerTL, jumpTL) = PadLinkProtocol.computeSnapReports(30, 400, 3000, 2000)
+        assertEquals(-32767, PadLinkProtocol.decodeMouseDx(cornerTL))
+        assertEquals(-32767, PadLinkProtocol.decodeMouseDy(cornerTL))
+        assertNotNull(jumpTL)
+        assertEquals(30, PadLinkProtocol.decodeMouseDx(jumpTL!!))
+        assertEquals(400, PadLinkProtocol.decodeMouseDy(jumpTL))
+
+        // Right-bottom quadrant (entryX=2970, entryY=1600 on 3000x2000) -> clamp (+32767,+32767), jump (-29,-399)
+        val (cornerRB, jumpRB) = PadLinkProtocol.computeSnapReports(2970, 1600, 3000, 2000)
+        assertEquals(32767, PadLinkProtocol.decodeMouseDx(cornerRB))
+        assertEquals(32767, PadLinkProtocol.decodeMouseDy(cornerRB))
+        assertNotNull(jumpRB)
+        assertEquals(-29, PadLinkProtocol.decodeMouseDx(jumpRB!!))
+        assertEquals(-399, PadLinkProtocol.decodeMouseDy(jumpRB))
+
+        // Exact origin needs no second jump report
+        val (_, jumpZero) = PadLinkProtocol.computeSnapReports(0, 0, 3000, 2000)
+        assertNull(jumpZero)
+    }
+
+    @Test
+    fun edgeEnterPayloadSupportsAlignedAndLegacyFormats() {
+        val aligned = PadLinkProtocol.encodeEdgeEnter(PadLinkProtocol.EDGE_LEFT, 0.5f)
+        assertEquals(2, aligned.size)
+        val decAligned = PadLinkProtocol.decodeEdgeEnter(aligned)
+        assertEquals(PadLinkProtocol.EDGE_LEFT, decAligned.returnEdge)
+        assertNotNull(decAligned.yRatio)
+        assertEquals(0.5f, decAligned.yRatio!!, 0.01f)
+
+        val legacy = PadLinkProtocol.encodeEdgeEnter(PadLinkProtocol.EDGE_RIGHT, null)
+        assertEquals(1, legacy.size)
+        val decLegacy = PadLinkProtocol.decodeEdgeEnter(legacy)
+        assertEquals(PadLinkProtocol.EDGE_RIGHT, decLegacy.returnEdge)
+        assertNull(decLegacy.yRatio)
     }
 
     @Test
@@ -72,7 +144,7 @@ class ProtocolAndHidTest {
     }
 
     @Test
-    fun keyboardStateTracksModifiersAndSixKeyRollover() {
+    fun keyboardStateTracksModifiersSixKeyRolloverAndOverflowPromotion() {
         val state = HidKeyboardState()
 
         val ctrlDown = state.onKey(KeyEvent.KEYCODE_CTRL_LEFT, true)
@@ -91,13 +163,59 @@ class ProtocolAndHidTest {
         assertNotNull(cUp)
         assertEquals(0.toByte(), cUp!![2])
 
+        state.reset()
+
+        // Press 7 keys: first 6 fill slots, 7th queues without redundant report
+        val sevenKeys = listOf(
+            KeyEvent.KEYCODE_A, KeyEvent.KEYCODE_B, KeyEvent.KEYCODE_C,
+            KeyEvent.KEYCODE_D, KeyEvent.KEYCODE_E, KeyEvent.KEYCODE_F,
+            KeyEvent.KEYCODE_G
+        )
+        for (i in 0 until 6) {
+            assertNotNull(state.onKey(sevenKeys[i], true))
+        }
+        // 7th key overflows 6KRO report (report unchanged -> null)
+        assertNull(state.onKey(KeyEvent.KEYCODE_G, true))
+
+        // Releasing A promotes G into the 6-key report
+        val afterReleaseA = state.onKey(KeyEvent.KEYCODE_A, false)
+        assertNotNull(afterReleaseA)
+        val usages = (2..7).map { afterReleaseA!![it].toInt() and 0xFF }
+        assertTrue(usages.contains(HidKeyMapper.toHidUsage(KeyEvent.KEYCODE_G)))
+        assertFalse(usages.contains(HidKeyMapper.toHidUsage(KeyEvent.KEYCODE_A)))
+
         val cleared = state.reset()
         assertArrayEquals(ByteArray(PadLinkProtocol.KEYBOARD_REPORT_SIZE), cleared)
     }
 
     @Test
+    fun inputDeviceFilterHandlesMultiModeMouseTouchpadStylusAndTouchscreen() {
+        // Multi-mode Bluetooth mouse advertising SOURCE_MOUSE | SOURCE_JOYSTICK (like SPK7328)
+        val multiModeMouseSource = InputDevice.SOURCE_MOUSE or InputDevice.SOURCE_JOYSTICK
+        assertTrue(InputDeviceFilter.isAllowedMouseEvent(multiModeMouseSource, MotionEvent.TOOL_TYPE_MOUSE))
+
+        // Captured relative mouse event
+        assertTrue(InputDeviceFilter.isAllowedMouseEvent(InputDevice.SOURCE_MOUSE_RELATIVE, MotionEvent.TOOL_TYPE_UNKNOWN))
+
+        // Keyboard-folio touchpad emitting SOURCE_MOUSE with TOOL_TYPE_FINGER
+        assertTrue(InputDeviceFilter.isAllowedMouseEvent(InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_FINGER))
+
+        // Pure joystick without mouse capability must be rejected
+        assertFalse(InputDeviceFilter.isAllowedMouseEvent(InputDevice.SOURCE_JOYSTICK, MotionEvent.TOOL_TYPE_MOUSE))
+
+        // Stylus & touchscreen finger must be rejected from mouse forwarding
+        assertFalse(InputDeviceFilter.isAllowedMouseEvent(InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        assertFalse(InputDeviceFilter.isAllowedMouseEvent(InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
+
+        // Touchscreen finger and stylus trigger instant exit back to host
+        assertTrue(InputDeviceFilter.isTouchscreenOrStylusExit(InputDevice.SOURCE_TOUCHSCREEN, MotionEvent.TOOL_TYPE_FINGER))
+        assertTrue(InputDeviceFilter.isTouchscreenOrStylusExit(InputDevice.SOURCE_STYLUS, MotionEvent.TOOL_TYPE_STYLUS))
+        assertFalse(InputDeviceFilter.isTouchscreenOrStylusExit(InputDevice.SOURCE_MOUSE, MotionEvent.TOOL_TYPE_MOUSE))
+    }
+
+    @Test
     fun discoveryBeaconParsesValidAndRejectsInvalid() {
-        val parsed = LanDiscovery.parseBeacon("PADLINK|1|OPPO Pad 3 Pro|27189", "192.168.43.1", 1234L)
+        val parsed = LanDiscovery.parseBeacon("PADLINK|2|OPPO Pad 3 Pro|27189", "192.168.43.1", 1234L)
         assertNotNull(parsed)
         assertEquals("OPPO Pad 3 Pro", parsed!!.name)
         assertEquals("192.168.43.1", parsed.ip)
@@ -133,31 +251,54 @@ class ProtocolAndHidTest {
     }
 
     @Test
-    fun returnEdgeDetectorRespectsCooldownDirectionAndThreshold() {
+    fun returnEdgeDetectorRespectsCooldownDragDirectionAndThreshold() {
         val detector = ReturnEdgeDetector(cooldownMs = 400L, pushThreshold = 30)
         detector.onEnterRemote(PadLinkProtocol.EDGE_LEFT, nowMs = 1000L)
         detector.onEdgeHover(true)
 
         // Within cooldown: must not trigger even with strong push left
-        assertFalse(detector.onMouseDeltaX(-50, nowMs = 1200L))
+        assertFalse(detector.onMouseDeltaX(-50, buttonsDown = 0, nowMs = 1200L))
+
+        // Drag protection: holding left mouse button must never trigger and clears accumulation
+        assertFalse(detector.onMouseDeltaX(-20, buttonsDown = 0, nowMs = 1450L))
+        assertFalse(detector.onMouseDeltaX(-60, buttonsDown = 1, nowMs = 1480L))
+        assertFalse(detector.onMouseDeltaX(-15, buttonsDown = 0, nowMs = 1490L))
 
         // After cooldown: pushing right (into receiver screen) must not trigger
-        assertFalse(detector.onMouseDeltaX(40, nowMs = 1500L))
+        assertFalse(detector.onMouseDeltaX(40, buttonsDown = 0, nowMs = 1500L))
 
         // Pushing left accumulates and cancels if user reverses
-        assertFalse(detector.onMouseDeltaX(-20, nowMs = 1550L))
-        assertFalse(detector.onMouseDeltaX(5, nowMs = 1560L))
-        assertFalse(detector.onMouseDeltaX(-20, nowMs = 1570L))
+        assertFalse(detector.onMouseDeltaX(-20, buttonsDown = 0, nowMs = 1550L))
+        assertFalse(detector.onMouseDeltaX(5, buttonsDown = 0, nowMs = 1560L))
+        assertFalse(detector.onMouseDeltaX(-20, buttonsDown = 0, nowMs = 1570L))
 
         // Reaching threshold triggers exactly once
-        assertTrue(detector.onMouseDeltaX(-10, nowMs = 1580L))
-        assertFalse(detector.onMouseDeltaX(-50, nowMs = 1600L))
+        assertTrue(detector.onMouseDeltaX(-10, buttonsDown = 0, nowMs = 1580L))
+        assertFalse(detector.onMouseDeltaX(-50, buttonsDown = 0, nowMs = 1600L))
 
         // Re-entering on RIGHT edge works symmetrically
         detector.onEnterRemote(PadLinkProtocol.EDGE_RIGHT, nowMs = 2000L)
         detector.onEdgeHover(true)
-        assertFalse(detector.onMouseDeltaX(15, nowMs = 2500L))
-        assertTrue(detector.onMouseDeltaX(15, nowMs = 2520L))
+        assertFalse(detector.onMouseDeltaX(15, buttonsDown = 0, nowMs = 2500L))
+        assertTrue(detector.onMouseDeltaX(15, buttonsDown = 0, nowMs = 2520L))
+    }
+
+    @Test
+    fun edgeStripCornerDeadzoneAndYRatioWorkAcrossScreenSizes() {
+        // Large tablet screen (2120px height, 216px deadzone) -> strip spans [216, 1904)
+        val tablet = EdgeTriggerOverlay.computeStripBounds(2120, 216)
+        assertEquals(216, tablet.topY)
+        assertEquals(2120 - 432, tablet.height)
+
+        // Small window clamps deadzone to 20% of height each side
+        val small = EdgeTriggerOverlay.computeStripBounds(500, 200)
+        assertEquals(100, small.topY)
+        assertEquals(300, small.height)
+
+        // Y ratio maps strip midpoint to 0.5f and clamps out-of-range coordinates
+        assertEquals(0.5f, EdgeTriggerOverlay.computeYRatio(tablet.height / 2f, tablet.topY, 2120), 0.01f)
+        assertEquals(0f, EdgeTriggerOverlay.computeYRatio(-500f, tablet.topY, 2120), 0.001f)
+        assertEquals(1f, EdgeTriggerOverlay.computeYRatio(5000f, tablet.topY, 2120), 0.001f)
     }
 
     @Test

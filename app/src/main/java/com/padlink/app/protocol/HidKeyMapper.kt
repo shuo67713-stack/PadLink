@@ -1,10 +1,66 @@
 package com.padlink.app.protocol
 
+import android.view.InputDevice
 import android.view.KeyEvent
+import android.view.MotionEvent
+
+/**
+ * Shared input-source filtering rules:
+ * - Accepts standard mice, touchpads, and multi-mode Bluetooth/2.4G mice that also expose
+ *   joystick capability flags (as long as the event itself is mouse/touchpad-sourced or TOOL_TYPE_MOUSE).
+ * - Rejects stylus/eraser/touchscreen fingers from triggering pointer forwarding.
+ */
+object InputDeviceFilter {
+    private const val SOURCE_MOUSE_LIKE = InputDevice.SOURCE_MOUSE
+    private const val SOURCE_MOUSE_REL = InputDevice.SOURCE_MOUSE_RELATIVE
+    private const val SOURCE_TRACKBALL = InputDevice.SOURCE_TRACKBALL
+    private const val SOURCE_TOUCHPAD = InputDevice.SOURCE_TOUCHPAD
+    private const val SOURCE_JOYSTICK = InputDevice.SOURCE_JOYSTICK
+    private const val SOURCE_TOUCHSCREEN = InputDevice.SOURCE_TOUCHSCREEN
+
+    fun isAllowedMouseEvent(source: Int, toolType: Int): Boolean {
+        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            return false
+        }
+        val hasMouseSource = (source and SOURCE_MOUSE_LIKE) == SOURCE_MOUSE_LIKE ||
+            (source and SOURCE_MOUSE_REL) == SOURCE_MOUSE_REL ||
+            (source and SOURCE_TRACKBALL) == SOURCE_TRACKBALL ||
+            (source and SOURCE_TOUCHPAD) == SOURCE_TOUCHPAD
+        if (hasMouseSource) {
+            return true
+        }
+        if (toolType == MotionEvent.TOOL_TYPE_FINGER) {
+            return false
+        }
+        if (toolType == MotionEvent.TOOL_TYPE_MOUSE) {
+            val isPureJoystick = (source and SOURCE_JOYSTICK) == SOURCE_JOYSTICK
+            return !isPureJoystick
+        }
+        return false
+    }
+
+    fun isTouchscreenOrStylusExit(source: Int, toolType: Int): Boolean {
+        if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
+            return true
+        }
+        val isTouchscreen = (source and SOURCE_TOUCHSCREEN) == SOURCE_TOUCHSCREEN
+        return isTouchscreen && toolType == MotionEvent.TOOL_TYPE_FINGER
+    }
+
+    fun isLocalSystemPassthroughKey(keyCode: Int): Boolean = when (keyCode) {
+        KeyEvent.KEYCODE_VOLUME_UP,
+        KeyEvent.KEYCODE_VOLUME_DOWN,
+        KeyEvent.KEYCODE_VOLUME_MUTE,
+        KeyEvent.KEYCODE_POWER,
+        KeyEvent.KEYCODE_CAMERA,
+        KeyEvent.KEYCODE_HEADSETHOOK -> true
+        else -> false
+    }
+}
 
 /**
  * Maps Android KeyEvent keyCodes to USB HID Usage IDs (Usage Page 0x07)
- * and maintains a 6-key rollover HID keyboard state machine.
+ * and maintains a 6-key rollover HID keyboard state machine with overflow tracking.
  */
 object HidKeyMapper {
     const val MOD_LEFT_CTRL = 1 shl 0
@@ -99,7 +155,10 @@ object HidKeyMapper {
 
 class HidKeyboardState {
     private var modifiers = 0
-    private val pressedKeys = ArrayList<Int>(6)
+    // Holds all currently pressed usages in press order; report emits up to 6 and promotes
+    // overflow keys cleanly as slots free up.
+    private val pressedKeys = ArrayList<Int>(8)
+    private var lastEmittedReport = ByteArray(PadLinkProtocol.KEYBOARD_REPORT_SIZE)
 
     val currentModifiers: Int
         get() = modifiers
@@ -110,7 +169,7 @@ class HidKeyboardState {
             val next = if (isDown) modifiers or mod else modifiers and mod.inv()
             if (next == modifiers) return null
             modifiers = next
-            return buildReport()
+            return emitIfChanged()
         }
 
         val usage = HidKeyMapper.toHidUsage(keyCode)
@@ -120,9 +179,6 @@ class HidKeyboardState {
             if (pressedKeys.contains(usage)) {
                 false
             } else {
-                if (pressedKeys.size >= 6) {
-                    pressedKeys.removeAt(0)
-                }
                 pressedKeys.add(usage)
                 true
             }
@@ -130,24 +186,34 @@ class HidKeyboardState {
             pressedKeys.remove(usage)
         }
 
-        return if (changed) buildReport() else null
+        return if (changed) emitIfChanged() else null
     }
 
     fun reset(): ByteArray {
         modifiers = 0
         pressedKeys.clear()
-        return ByteArray(PadLinkProtocol.KEYBOARD_REPORT_SIZE)
+        val empty = ByteArray(PadLinkProtocol.KEYBOARD_REPORT_SIZE)
+        lastEmittedReport = empty.copyOf()
+        return empty
     }
 
     fun buildReport(): ByteArray {
         val report = ByteArray(PadLinkProtocol.KEYBOARD_REPORT_SIZE)
         report[0] = (modifiers and 0xFF).toByte()
         report[1] = 0
-        for (i in pressedKeys.indices) {
-            if (i < 6) {
-                report[2 + i] = (pressedKeys[i] and 0xFF).toByte()
-            }
+        val count = minOf(6, pressedKeys.size)
+        for (i in 0 until count) {
+            report[2 + i] = (pressedKeys[i] and 0xFF).toByte()
         }
         return report
+    }
+
+    private fun emitIfChanged(): ByteArray? {
+        val next = buildReport()
+        if (next.contentEquals(lastEmittedReport)) {
+            return null
+        }
+        lastEmittedReport = next.copyOf()
+        return next
     }
 }

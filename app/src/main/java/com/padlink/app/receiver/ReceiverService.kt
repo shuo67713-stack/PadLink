@@ -10,7 +10,9 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.ServiceConnection
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -23,6 +25,7 @@ import com.padlink.app.net.LanDiscovery
 import com.padlink.app.protocol.PadLinkProtocol
 import com.padlink.app.protocol.ReturnEdgeDetector
 import com.padlink.app.ui.EdgeTriggerOverlay
+import com.padlink.app.ui.KeepAliveOverlay
 import rikka.shizuku.Shizuku
 import java.io.BufferedInputStream
 import java.io.BufferedOutputStream
@@ -38,6 +41,10 @@ class ReceiverService : Service() {
     companion object {
         private const val CHANNEL_ID = "padlink_receiver"
         private const val NOTIF_ID = 1001
+        private const val BIND_RETRY_INTERVAL_MS = 5000L
+        private const val MAX_BIND_ATTEMPTS = 4
+        private const val CLIENT_SO_TIMEOUT_MS = 6500
+        private const val SNAP_VELOCITY_RESET_MS = 42L
 
         @Volatile
         var isRunning: Boolean = false
@@ -57,11 +64,17 @@ class ReceiverService : Service() {
     private val outputLock = Any()
     private val returnDetector = ReturnEdgeDetector()
 
+    @Volatile
     private var uhidService: IUhidService? = null
+    @Volatile
+    private var serviceBound: Boolean = false
+    private var bindAttempts: Int = 0
+
     private var serverSocket: ServerSocket? = null
     private var activeClient: Socket? = null
     private var acceptThread: Thread? = null
     private var returnEdgeOverlay: EdgeTriggerOverlay? = null
+    private var keepAliveOverlay: KeepAliveOverlay? = null
     private val broadcaster = LanDiscovery.Broadcaster(PadLinkProtocol.CONTROL_PORT)
 
     private val userServiceArgs by lazy {
@@ -74,13 +87,43 @@ class ReceiverService : Service() {
             .version(BuildConfig.VERSION_CODE)
     }
 
+    private val bindRetryRunnable = Runnable {
+        if (!running.get() || serviceBound) return@Runnable
+        if (bindAttempts >= MAX_BIND_ATTEMPTS) {
+            updateStatus("Shizuku 用户服务无响应，请重启 Shizuku 或在开发者选项开启「禁止权限监控」后重试")
+            stopSelf()
+            return@Runnable
+        }
+        attemptShizukuBind()
+    }
+
+    private val binderDeadListener = Shizuku.OnBinderDeadListener {
+        mainHandler.post {
+            if (!running.get()) return@post
+            serviceBound = false
+            uhidService = null
+            updateStatus("Shizuku 服务已断开，等待恢复...")
+        }
+    }
+
+    private val binderReceivedListener = Shizuku.OnBinderReceivedListener {
+        mainHandler.post {
+            if (!running.get() || serviceBound) return@post
+            bindAttempts = 0
+            attemptShizukuBind()
+        }
+    }
+
     private val userServiceConnection = object : ServiceConnection {
         override fun onServiceConnected(name: ComponentName?, binder: IBinder?) {
+            mainHandler.removeCallbacks(bindRetryRunnable)
             if (binder == null || !binder.pingBinder()) {
-                updateStatus("Shizuku 绑定失败")
-                stopSelf()
+                serviceBound = false
+                scheduleBindRetry("Shizuku 绑定句柄无效，正在重试...")
                 return
             }
+            serviceBound = true
+            bindAttempts = 0
             val svc = IUhidService.Stub.asInterface(binder)
             uhidService = svc
             Thread({
@@ -90,7 +133,7 @@ class ReceiverService : Service() {
                     updateStatus("启动失败：$uhidStatus")
                     stopSelf()
                 } else {
-                    startTcpServer()
+                    ensureTcpServerRunning()
                     broadcaster.start()
                     val ips = LanDiscovery.localIpv4Addresses().joinToString(", ").ifBlank { "无局域网IP" }
                     updateStatus("等待主控连接 | $ips:${PadLinkProtocol.CONTROL_PORT} | $uhidStatus")
@@ -99,20 +142,25 @@ class ReceiverService : Service() {
         }
 
         override fun onServiceDisconnected(name: ComponentName?) {
+            serviceBound = false
             uhidService = null
             if (running.get()) {
-                updateStatus("Shizuku 服务已断开")
+                bindAttempts = 0
+                scheduleBindRetry("Shizuku 用户服务已断开，正在自动重连...")
             }
         }
     }
 
     override fun onCreate() {
         super.onCreate()
-        returnEdgeOverlay = EdgeTriggerOverlay(this) { inEdge ->
+        keepAliveOverlay = KeepAliveOverlay(this)
+        returnEdgeOverlay = EdgeTriggerOverlay(this) { inEdge, _ ->
             synchronized(detectorLock) {
                 returnDetector.onEdgeHover(inEdge)
             }
         }
+        Shizuku.addBinderDeadListener(binderDeadListener)
+        Shizuku.addBinderReceivedListener(binderReceivedListener)
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -121,15 +169,53 @@ class ReceiverService : Service() {
         }
         isRunning = true
         startForegroundInternal("正在初始化 Shizuku 虚拟键鼠...")
-        updateStatus("正在绑定 Shizuku...")
+        keepAliveOverlay?.attach()
+
+        bindAttempts = 0
+        serviceBound = false
+        attemptShizukuBind()
+        return START_STICKY
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        returnEdgeOverlay?.refreshGeometry()
+    }
+
+    private fun attemptShizukuBind() {
+        if (!running.get() || serviceBound) return
+        mainHandler.removeCallbacks(bindRetryRunnable)
+
+        if (!Shizuku.pingBinder()) {
+            scheduleBindRetry("未检测到 Shizuku，等待启动中...")
+            return
+        }
+        val granted = runCatching {
+            Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+        }.getOrDefault(false)
+        if (!granted) {
+            updateStatus("Shizuku 权限未授予，请返回主界面重新授权")
+            stopSelf()
+            return
+        }
+
+        bindAttempts++
+        val suffix = if (bindAttempts > 1) " (第 $bindAttempts 次重试)" else ""
+        updateStatus("正在绑定 Shizuku...$suffix")
 
         try {
             Shizuku.bindUserService(userServiceArgs, userServiceConnection)
+            // Self-healing timer: Shizuku drops timed-out user-service spawns without calling onServiceDisconnected
+            mainHandler.postDelayed(bindRetryRunnable, BIND_RETRY_INTERVAL_MS)
         } catch (t: Throwable) {
-            updateStatus("Shizuku 绑定异常: ${t.message}")
-            stopSelf()
+            scheduleBindRetry("Shizuku 绑定异常 (${t.message})，正在重试...")
         }
-        return START_STICKY
+    }
+
+    private fun scheduleBindRetry(statusMsg: String) {
+        updateStatus(statusMsg)
+        mainHandler.removeCallbacks(bindRetryRunnable)
+        mainHandler.postDelayed(bindRetryRunnable, BIND_RETRY_INTERVAL_MS)
     }
 
     private fun startForegroundInternal(contentText: String) {
@@ -149,14 +235,17 @@ class ReceiverService : Service() {
             .setOngoing(true)
             .build()
 
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
         }
     }
 
-    private fun startTcpServer() {
+    private fun ensureTcpServerRunning() {
+        if (serverSocket != null && serverSocket?.isClosed == false) return
         acceptThread = Thread({
             try {
                 val ss = ServerSocket(PadLinkProtocol.CONTROL_PORT).apply {
@@ -166,6 +255,7 @@ class ReceiverService : Service() {
                 while (running.get() && !ss.isClosed) {
                     val client = ss.accept()
                     client.tcpNoDelay = true
+                    client.soTimeout = CLIENT_SO_TIMEOUT_MS
                     runCatching { activeClient?.close() }
                     activeClient = client
                     handleClient(client)
@@ -192,9 +282,10 @@ class ReceiverService : Service() {
                     PadLinkProtocol.MSG_MOUSE -> {
                         runCatching { uhidService?.writeMouse(frame.payload) }
                         if (frame.payload.size == PadLinkProtocol.MOUSE_REPORT_SIZE) {
-                            val dx = frame.payload[1].toInt()
+                            val buttons = PadLinkProtocol.decodeMouseButtons(frame.payload)
+                            val dx = PadLinkProtocol.decodeMouseDx(frame.payload)
                             val shouldReturn = synchronized(detectorLock) {
-                                returnDetector.onMouseDeltaX(dx, SystemClock.uptimeMillis())
+                                returnDetector.onMouseDeltaX(dx, buttons, SystemClock.uptimeMillis())
                             }
                             if (shouldReturn) {
                                 runCatching { uhidService?.releaseAll() }
@@ -213,17 +304,16 @@ class ReceiverService : Service() {
                         mainHandler.post { returnEdgeOverlay?.hide() }
                     }
                     PadLinkProtocol.MSG_EDGE_ENTER -> {
-                        val returnEdge = if (frame.payload.isNotEmpty()) {
-                            frame.payload[0]
-                        } else {
-                            PadLinkProtocol.EDGE_LEFT
-                        }
+                        val enter = PadLinkProtocol.decodeEdgeEnter(frame.payload)
                         synchronized(detectorLock) {
-                            returnDetector.onEnterRemote(returnEdge, SystemClock.uptimeMillis())
+                            returnDetector.onEnterRemote(enter.returnEdge, SystemClock.uptimeMillis())
+                        }
+                        if (enter.yRatio != null) {
+                            alignCursorToEntryEdge(enter.returnEdge, enter.yRatio)
                         }
                         mainHandler.post {
                             if (Settings.canDrawOverlays(this)) {
-                                returnEdgeOverlay?.show(returnEdge)
+                                returnEdgeOverlay?.show(enter.returnEdge)
                             }
                         }
                     }
@@ -242,7 +332,7 @@ class ReceiverService : Service() {
                 }
             }
         } catch (_: Throwable) {
-            // client disconnected
+            // client disconnected or heartbeat watchdog timed out
         } finally {
             mainHandler.post { returnEdgeOverlay?.hide() }
             runCatching { uhidService?.releaseAll() }
@@ -257,6 +347,34 @@ class ReceiverService : Service() {
         }
     }
 
+    /**
+     * Snaps the virtual cursor to the matching receiver entry edge & vertical height using
+     * nearest-corner clamp + AOSP VelocityTracker stop-window reset (42ms) + exact 1:1 jump.
+     */
+    private fun alignCursorToEntryEdge(returnEdge: Byte, yRatio: Float) {
+        val (w, h) = EdgeTriggerOverlay.getScreenSize(this)
+        val inset = maxOf(28, (12f * resources.displayMetrics.density).toInt())
+        val entryX = if (returnEdge == PadLinkProtocol.EDGE_LEFT) {
+            minOf(inset, w - 1)
+        } else {
+            (w - 1 - inset).coerceAtLeast(0)
+        }
+        val entryY = (yRatio * (h - 1)).toInt().coerceIn(0, h - 1)
+
+        val (cornerReport, jumpReport) = PadLinkProtocol.computeSnapReports(entryX, entryY, w, h)
+        runCatching { uhidService?.writeMouse(cornerReport) }
+        if (jumpReport != null && running.get()) {
+            try {
+                Thread.sleep(SNAP_VELOCITY_RESET_MS)
+            } catch (_: InterruptedException) {
+                return
+            }
+            if (running.get()) {
+                runCatching { uhidService?.writeMouse(jumpReport) }
+            }
+        }
+    }
+
     private fun updateStatus(msg: String) {
         currentStatus = msg
         mainHandler.post {
@@ -267,8 +385,14 @@ class ReceiverService : Service() {
     override fun onDestroy() {
         running.set(false)
         isRunning = false
+        serviceBound = false
+        mainHandler.removeCallbacks(bindRetryRunnable)
+        Shizuku.removeBinderDeadListener(binderDeadListener)
+        Shizuku.removeBinderReceivedListener(binderReceivedListener)
+
         broadcaster.stop()
-        mainHandler.post { returnEdgeOverlay?.hide() }
+        returnEdgeOverlay?.hide()
+        keepAliveOverlay?.detach()
         runCatching { activeClient?.close() }
         runCatching { serverSocket?.close() }
         acceptThread?.interrupt()

@@ -10,6 +10,7 @@ import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.content.res.Configuration
 import android.graphics.drawable.Icon
 import android.os.Build
 import android.os.Handler
@@ -33,9 +34,10 @@ import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Persistent background host session service.
+ * Persistent background host session service (zero screen sharing / pure HID).
  * Keeps TCP_NODELAY link alive while the user freely uses any app on the host tablet,
- * monitors the invisible screen-edge strip, and launches transparent pointer capture seamlessly.
+ * monitors the corner-protected invisible screen-edge strip, and launches transparent
+ * pointer capture seamlessly with automatic reconnect on transient Wi-Fi glitches.
  */
 class HostSessionService : Service() {
 
@@ -54,6 +56,11 @@ class HostSessionService : Service() {
         private const val NOTIF_ID = 1002
         private const val EDGE_DWELL_MS = 45L
         private const val RETURN_COOLDOWN_MS = 650L
+        private const val SOCKET_SO_TIMEOUT_MS = 6500
+        private const val MAX_RECONNECT_ATTEMPTS = 3
+        private const val RECONNECT_BACKOFF_MS = 1500L
+
+        private val POISON_FRAME = PadLinkProtocol.Frame(0.toByte(), ByteArray(0))
 
         @Volatile
         var instance: HostSessionService? = null
@@ -111,6 +118,7 @@ class HostSessionService : Service() {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val running = AtomicBoolean(false)
+    private val sessionAlive = AtomicBoolean(false)
     private val sendQueue = LinkedBlockingQueue<PadLinkProtocol.Frame>()
 
     private var socket: Socket? = null
@@ -119,18 +127,25 @@ class HostSessionService : Service() {
 
     private var returnCooldownUntilMs: Long = 0L
     private var requireExitBeforeReenter: Boolean = false
+    private var lastEdgeYRatio: Float = 0.5f
+
     private val edgeTriggerRunnable = Runnable {
         if (isConnected && !isCapturing) {
-            enterRemoteControl()
+            enterRemoteControl(yRatio = lastEdgeYRatio)
         }
     }
 
     override fun onCreate() {
         super.onCreate()
         instance = this
-        edgeOverlay = EdgeTriggerOverlay(this) { inEdge ->
-            mainHandler.post { handleHostEdgeHover(inEdge) }
+        edgeOverlay = EdgeTriggerOverlay(this) { inEdge, yRatio ->
+            mainHandler.post { handleHostEdgeHover(inEdge, yRatio) }
         }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        edgeOverlay?.refreshGeometry()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -140,7 +155,7 @@ class HostSessionService : Service() {
                 return START_NOT_STICKY
             }
             ACTION_ENTER_REMOTE -> {
-                if (isConnected) enterRemoteControl()
+                if (isConnected) enterRemoteControl(yRatio = null)
                 return START_STICKY
             }
             ACTION_SET_EDGE -> {
@@ -179,12 +194,13 @@ class HostSessionService : Service() {
         return START_STICKY
     }
 
-    private fun handleHostEdgeHover(inEdge: Boolean) {
+    private fun handleHostEdgeHover(inEdge: Boolean, yRatio: Float) {
         mainHandler.removeCallbacks(edgeTriggerRunnable)
         if (!inEdge) {
             requireExitBeforeReenter = false
             return
         }
+        lastEdgeYRatio = yRatio
         if (!isConnected || isCapturing) return
         val now = SystemClock.uptimeMillis()
         if (now < returnCooldownUntilMs) return
@@ -193,14 +209,17 @@ class HostSessionService : Service() {
         mainHandler.postDelayed(edgeTriggerRunnable, EDGE_DWELL_MS)
     }
 
-    fun enterRemoteControl() {
+    fun enterRemoteControl(yRatio: Float? = null) {
         if (!isConnected || isCapturing) return
         isCapturing = true
         mainHandler.removeCallbacks(edgeTriggerRunnable)
         edgeOverlay?.hide()
 
         val receiverReturnEdge = PadLinkProtocol.oppositeEdge(crossingEdge)
-        enqueueFrame(PadLinkProtocol.MSG_EDGE_ENTER, byteArrayOf(receiverReturnEdge))
+        enqueueFrame(
+            PadLinkProtocol.MSG_EDGE_ENTER,
+            PadLinkProtocol.encodeEdgeEnter(receiverReturnEdge, yRatio)
+        )
 
         val launch = Intent(this, HostControlActivity::class.java).apply {
             addFlags(
@@ -242,136 +261,116 @@ class HostSessionService : Service() {
 
     private fun startNetworkLoop(ips: List<String>, port: Int, name: String) {
         running.set(true)
-        sendQueue.clear()
         netThread = Thread({
-            var connectedSocket: Socket? = null
-            var connectedIp = ""
-            var lastError: Throwable? = null
+            var everConnected = false
+            var reconnectAttempt = 0
 
-            for (ip in ips) {
-                if (!running.get()) break
-                try {
-                    val s = Socket()
-                    s.tcpNoDelay = true
-                    s.connect(InetSocketAddress(ip, port), 2500)
-                    connectedSocket = s
-                    connectedIp = ip
-                    break
-                } catch (t: Throwable) {
-                    lastError = t
-                }
-            }
+            while (running.get()) {
+                sendQueue.clear()
+                var connectedSocket: Socket? = null
+                var connectedIp = ""
+                var lastError: Throwable? = null
 
-            if (connectedSocket == null || !running.get()) {
-                isConnected = false
-                currentStatus = "连接失败：${lastError?.message ?: "无法到达被控平板"}"
-                mainHandler.post {
-                    Toast.makeText(this, currentStatus, Toast.LENGTH_LONG).show()
-                    notifyUi()
-                    stopSelf()
-                }
-                return@Thread
-            }
-
-            socket = connectedSocket
-            isConnected = true
-            val edgeHint = if (Settings.canDrawOverlays(this)) {
-                val dir = if (crossingEdge == PadLinkProtocol.EDGE_RIGHT) "右侧" else "左侧"
-                "鼠标划向${dir}边缘即可跨屏"
-            } else {
-                "可点击「切过去」或开启悬浮窗启用边缘划屏"
-            }
-            currentStatus = "已直连 $name ($connectedIp) · $edgeHint"
-            mainHandler.post {
-                updateNotification(currentStatus)
-                attachEdgeStripIfAllowed()
-                notifyUi()
-                // If user has no overlay permission, jump straight into transparent control once
-                if (!Settings.canDrawOverlays(this)) {
-                    enterRemoteControl()
-                }
-            }
-
-            try {
-                val out = DataOutputStream(BufferedOutputStream(connectedSocket.getOutputStream(), 1024))
-                val input = DataInputStream(BufferedInputStream(connectedSocket.getInputStream(), 1024))
-
-                val reader = Thread({
+                for (ip in ips) {
+                    if (!running.get()) break
                     try {
-                        while (running.get() && !connectedSocket.isClosed) {
-                            val frame = PadLinkProtocol.readFrame(input)
-                            when (frame.type) {
-                                PadLinkProtocol.MSG_PONG -> {
-                                    if (frame.payload.size == 8) {
-                                        val sentNs = PadLinkProtocol.decodeLong(frame.payload)
-                                        lastRttMs = (System.nanoTime() - sentNs) / 1_000_000.0
-                                        notifyUi()
-                                    }
-                                }
-                                PadLinkProtocol.MSG_CLIPBOARD -> {
-                                    val remoteText = String(frame.payload, StandardCharsets.UTF_8)
-                                    mainHandler.post {
-                                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                        cm.setPrimaryClip(ClipData.newPlainText("PadLink", remoteText))
-                                    }
-                                }
-                                PadLinkProtocol.MSG_RETURN_HOST -> {
-                                    mainHandler.post {
-                                        onRemoteReturnRequested?.invoke()
-                                    }
-                                }
-                            }
-                        }
-                    } catch (_: Throwable) {
-                        // disconnected
-                    } finally {
-                        isConnected = false
+                        val s = Socket()
+                        s.tcpNoDelay = true
+                        s.connect(InetSocketAddress(ip, port), 2500)
+                        s.soTimeout = SOCKET_SO_TIMEOUT_MS
+                        connectedSocket = s
+                        connectedIp = ip
+                        break
+                    } catch (t: Throwable) {
+                        lastError = t
+                    }
+                }
+
+                if (connectedSocket == null || !running.get()) {
+                    if (everConnected && running.get() && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+                        reconnectAttempt++
+                        currentStatus = "网络抖动，正在自动重连 $name ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS)..."
                         mainHandler.post {
-                            edgeOverlay?.hide()
-                            onRemoteReturnRequested?.invoke()
-                            if (running.get()) {
-                                currentStatus = "连接已断开"
-                                Toast.makeText(this, "与被控平板连接已断开", Toast.LENGTH_SHORT).show()
-                                notifyUi()
-                                stopSelf()
-                            }
+                            updateNotification(currentStatus)
+                            notifyUi()
                         }
-                    }
-                }, "PadLink-HostReader").apply {
-                    isDaemon = true
-                    start()
-                }
-
-                val pinger = Thread({
-                    try {
-                        while (running.get() && isConnected) {
-                            sendQueue.offer(
-                                PadLinkProtocol.Frame(
-                                    PadLinkProtocol.MSG_PING,
-                                    PadLinkProtocol.encodeLong(System.nanoTime())
-                                )
-                            )
-                            Thread.sleep(2000)
+                        try {
+                            Thread.sleep(RECONNECT_BACKOFF_MS)
+                        } catch (_: InterruptedException) {
+                            break
                         }
-                    } catch (_: InterruptedException) {
-                        // stop
+                        continue
                     }
-                }, "PadLink-HostPinger").apply {
-                    isDaemon = true
-                    start()
+
+                    isConnected = false
+                    currentStatus = if (everConnected) {
+                        "连接已断开（重连失败）"
+                    } else {
+                        "连接失败：${lastError?.message ?: "无法到达被控平板"}"
+                    }
+                    mainHandler.post {
+                        Toast.makeText(this, currentStatus, Toast.LENGTH_LONG).show()
+                        notifyUi()
+                        stopSelf()
+                    }
+                    return@Thread
                 }
 
-                while (running.get() && isConnected) {
-                    val frame = sendQueue.take()
-                    PadLinkProtocol.writeFrame(out, frame.type, frame.payload)
+                everConnected = true
+                reconnectAttempt = 0
+                socket = connectedSocket
+                sessionAlive.set(true)
+                isConnected = true
+
+                val edgeHint = if (Settings.canDrawOverlays(this)) {
+                    val dir = if (crossingEdge == PadLinkProtocol.EDGE_RIGHT) "右侧" else "左侧"
+                    "鼠标划向${dir}边缘即可跨屏"
+                } else {
+                    "可点击「切到另一台」或开启悬浮窗启用边缘划屏"
+                }
+                currentStatus = "已直连 $name ($connectedIp) · $edgeHint"
+                mainHandler.post {
+                    updateNotification(currentStatus)
+                    attachEdgeStripIfAllowed()
+                    notifyUi()
+                    if (!Settings.canDrawOverlays(this)) {
+                        enterRemoteControl(yRatio = null)
+                    }
                 }
 
-                pinger.interrupt()
-                reader.interrupt()
-            } catch (_: Throwable) {
-                // writer closed
-            } finally {
-                runCatching { connectedSocket.close() }
+                runConnectedSession(connectedSocket)
+
+                isConnected = false
+                sessionAlive.set(false)
+                socket = null
+                mainHandler.post {
+                    edgeOverlay?.hide()
+                    onRemoteReturnRequested?.invoke()
+                }
+
+                if (!running.get()) break
+
+                reconnectAttempt++
+                if (reconnectAttempt > MAX_RECONNECT_ATTEMPTS) {
+                    currentStatus = "连接已断开"
+                    mainHandler.post {
+                        Toast.makeText(this, "与被控平板连接已断开", Toast.LENGTH_SHORT).show()
+                        notifyUi()
+                        stopSelf()
+                    }
+                    return@Thread
+                }
+
+                currentStatus = "连接中断，正在自动重连 $name ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS)..."
+                mainHandler.post {
+                    updateNotification(currentStatus)
+                    notifyUi()
+                }
+                try {
+                    Thread.sleep(RECONNECT_BACKOFF_MS)
+                } catch (_: InterruptedException) {
+                    break
+                }
             }
         }, "PadLink-HostNet").apply {
             isDaemon = true
@@ -379,12 +378,92 @@ class HostSessionService : Service() {
         }
     }
 
+    private fun runConnectedSession(connectedSocket: Socket) {
+        try {
+            val out = DataOutputStream(BufferedOutputStream(connectedSocket.getOutputStream(), 1024))
+            val input = DataInputStream(BufferedInputStream(connectedSocket.getInputStream(), 1024))
+
+            val reader = Thread({
+                try {
+                    while (running.get() && sessionAlive.get() && !connectedSocket.isClosed) {
+                        val frame = PadLinkProtocol.readFrame(input)
+                        when (frame.type) {
+                            PadLinkProtocol.MSG_PONG -> {
+                                if (frame.payload.size == 8) {
+                                    val sentNs = PadLinkProtocol.decodeLong(frame.payload)
+                                    lastRttMs = (System.nanoTime() - sentNs) / 1_000_000.0
+                                    notifyUi()
+                                }
+                            }
+                            PadLinkProtocol.MSG_CLIPBOARD -> {
+                                val remoteText = String(frame.payload, StandardCharsets.UTF_8)
+                                mainHandler.post {
+                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                    cm.setPrimaryClip(ClipData.newPlainText("PadLink", remoteText))
+                                }
+                            }
+                            PadLinkProtocol.MSG_RETURN_HOST -> {
+                                mainHandler.post {
+                                    onRemoteReturnRequested?.invoke()
+                                }
+                            }
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // disconnected or heartbeat timeout
+                } finally {
+                    sessionAlive.set(false)
+                    sendQueue.offer(POISON_FRAME)
+                }
+            }, "PadLink-HostReader").apply {
+                isDaemon = true
+                start()
+            }
+
+            val pinger = Thread({
+                try {
+                    while (running.get() && sessionAlive.get()) {
+                        sendQueue.offer(
+                            PadLinkProtocol.Frame(
+                                PadLinkProtocol.MSG_PING,
+                                PadLinkProtocol.encodeLong(System.nanoTime())
+                            )
+                        )
+                        Thread.sleep(2000)
+                    }
+                } catch (_: InterruptedException) {
+                    // stop
+                }
+            }, "PadLink-HostPinger").apply {
+                isDaemon = true
+                start()
+            }
+
+            while (running.get() && sessionAlive.get()) {
+                val frame = sendQueue.take()
+                if (frame === POISON_FRAME) break
+                PadLinkProtocol.writeFrame(out, frame.type, frame.payload)
+            }
+
+            sessionAlive.set(false)
+            pinger.interrupt()
+            reader.interrupt()
+        } catch (_: Throwable) {
+            // writer closed
+        } finally {
+            sessionAlive.set(false)
+            runCatching { connectedSocket.close() }
+        }
+    }
+
     private fun stopNetworkOnly() {
         running.set(false)
+        sessionAlive.set(false)
         isConnected = false
         isCapturing = false
         mainHandler.removeCallbacks(edgeTriggerRunnable)
         edgeOverlay?.hide()
+        sendQueue.offer(POISON_FRAME)
         runCatching { socket?.close() }
         socket = null
         netThread?.interrupt()
@@ -402,10 +481,12 @@ class HostSessionService : Service() {
             nm.createNotificationChannel(ch)
         }
         val notif = buildNotification(contentText)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
-            startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
-        } else {
-            startForeground(NOTIF_ID, notif)
+        runCatching {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+            } else {
+                startForeground(NOTIF_ID, notif)
+            }
         }
     }
 

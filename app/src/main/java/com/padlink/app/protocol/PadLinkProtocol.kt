@@ -8,12 +8,13 @@ import java.nio.charset.StandardCharsets
 
 /**
  * Single source of truth for PadLink wire framing, HID descriptors, and Linux UHID packets.
+ * Pure HID input + clipboard + edge signaling only (zero screen sharing / zero video stream).
  */
 object PadLinkProtocol {
     const val CONTROL_PORT = 27189
     const val DISCOVERY_PORT = 27190
     const val DISCOVERY_MAGIC = "PADLINK"
-    const val PROTOCOL_VERSION = 1
+    const val PROTOCOL_VERSION = 2
 
     const val MSG_MOUSE: Byte = 0x01
     const val MSG_KEYBOARD: Byte = 0x02
@@ -29,13 +30,20 @@ object PadLinkProtocol {
 
     fun oppositeEdge(edge: Byte): Byte = if (edge == EDGE_LEFT) EDGE_RIGHT else EDGE_LEFT
 
-    const val MOUSE_REPORT_SIZE = 5
+    // 7-byte 16-bit relative mouse report: [buttons, dx_lo, dx_hi, dy_lo, dy_hi, vscroll, hscroll]
+    const val MOUSE_REPORT_SIZE = 7
     const val KEYBOARD_REPORT_SIZE = 8
     const val MAX_PAYLOAD_SIZE = 65535
 
     // Linux include/uapi/linux/uhid.h
+    const val UHID_DESTROY = 1
+    const val UHID_GET_REPORT = 9
+    const val UHID_GET_REPORT_REPLY = 10
     const val UHID_CREATE2 = 11
     const val UHID_INPUT2 = 12
+    const val UHID_SET_REPORT = 13
+    const val UHID_SET_REPORT_REPLY = 14
+    const val UHID_ERR_IO: Short = 5
     const val BUS_VIRTUAL: Short = 0x06
 
     const val VENDOR_ID = 0x18D1
@@ -43,8 +51,8 @@ object PadLinkProtocol {
     const val PRODUCT_ID_KEYBOARD = 0x504D
 
     /**
-     * Standard 5-byte relative mouse + vertical/horizontal wheel descriptor (same as scrcpy).
-     * Report format: [buttons, dx, dy, vscroll, hscroll]
+     * 5-button, 16-bit relative X/Y (-32767..32767), vertical + horizontal wheel USB HID mouse descriptor.
+     * Report format (7 bytes): [buttons, dx_lo, dx_hi, dy_lo, dy_hi, vscroll, hscroll]
      */
     val MOUSE_REPORT_DESC: ByteArray = byteArrayOf(
         0x05, 0x01,       // Usage Page (Generic Desktop)
@@ -66,25 +74,30 @@ object PadLinkProtocol {
         0x05, 0x01,       // Usage Page (Generic Desktop)
         0x09, 0x30,       // Usage (X)
         0x09, 0x31,       // Usage (Y)
+        0x16, 0x01, 0x80.toByte(), // Logical Minimum (-32767)
+        0x26, 0xFF.toByte(), 0x7F, // Logical Maximum (32767)
+        0x95.toByte(), 0x02, // Report Count (2)
+        0x75, 0x10,       // Report Size (16)
+        0x81.toByte(), 0x06, // Input (Data, Variable, Relative)
         0x09, 0x38,       // Usage (Wheel)
         0x15, 0x81.toByte(), // Logical Minimum (-127)
         0x25, 0x7F,       // Logical Maximum (127)
+        0x95.toByte(), 0x01, // Report Count (1)
         0x75, 0x08,       // Report Size (8)
-        0x95.toByte(), 0x03, // Report Count (3)
         0x81.toByte(), 0x06, // Input (Data, Variable, Relative)
         0x05, 0x0C,       // Usage Page (Consumer)
         0x0A, 0x38, 0x02, // Usage (AC Pan / horizontal scroll)
         0x15, 0x81.toByte(), // Logical Minimum (-127)
         0x25, 0x7F,       // Logical Maximum (127)
-        0x75, 0x08,       // Report Size (8)
         0x95.toByte(), 0x01, // Report Count (1)
+        0x75, 0x08,       // Report Size (8)
         0x81.toByte(), 0x06, // Input (Data, Variable, Relative)
         0xC0.toByte(),    // End Collection
         0xC0.toByte()     // End Collection
     )
 
     /**
-     * Standard 8-byte boot-compatible 6-key rollover keyboard descriptor (same as scrcpy).
+     * Standard 8-byte boot-compatible 6-key rollover keyboard descriptor.
      * Report format: [modifiers, 0x00, k0, k1, k2, k3, k4, k5]
      */
     val KEYBOARD_REPORT_DESC: ByteArray = byteArrayOf(
@@ -127,6 +140,8 @@ object PadLinkProtocol {
 
     data class Frame(val type: Byte, val payload: ByteArray)
 
+    data class EdgeEnterPayload(val returnEdge: Byte, val yRatio: Float?)
+
     fun writeFrame(out: DataOutputStream, type: Byte, payload: ByteArray) {
         require(payload.size <= MAX_PAYLOAD_SIZE) { "Payload too large: ${payload.size}" }
         out.writeByte(type.toInt())
@@ -154,13 +169,84 @@ object PadLinkProtocol {
         vscroll: Int = 0,
         hscroll: Int = 0
     ): ByteArray {
+        val clampedDx = dx.coerceIn(-32767, 32767)
+        val clampedDy = dy.coerceIn(-32767, 32767)
         return byteArrayOf(
             (buttons and 0x1F).toByte(),
-            dx.coerceIn(-127, 127).toByte(),
-            dy.coerceIn(-127, 127).toByte(),
+            (clampedDx and 0xFF).toByte(),
+            ((clampedDx ushr 8) and 0xFF).toByte(),
+            (clampedDy and 0xFF).toByte(),
+            ((clampedDy ushr 8) and 0xFF).toByte(),
             vscroll.coerceIn(-127, 127).toByte(),
             hscroll.coerceIn(-127, 127).toByte()
         )
+    }
+
+    fun decodeMouseButtons(report: ByteArray): Int {
+        if (report.isEmpty()) return 0
+        return report[0].toInt() and 0x1F
+    }
+
+    fun decodeMouseDx(report: ByteArray): Int {
+        if (report.size < MOUSE_REPORT_SIZE) return 0
+        val lo = report[1].toInt() and 0xFF
+        val hi = report[2].toInt() and 0xFF
+        return ((hi shl 8) or lo).toShort().toInt()
+    }
+
+    fun decodeMouseDy(report: ByteArray): Int {
+        if (report.size < MOUSE_REPORT_SIZE) return 0
+        val lo = report[3].toInt() and 0xFF
+        val hi = report[4].toInt() and 0xFF
+        return ((hi shl 8) or lo).toShort().toInt()
+    }
+
+    /**
+     * Encodes MSG_EDGE_ENTER. If yRatio is provided (0f..1f), appends a 2nd byte so the
+     * receiver can align the incoming cursor at the matching edge height.
+     */
+    fun encodeEdgeEnter(returnEdge: Byte, yRatio: Float? = null): ByteArray {
+        if (yRatio == null) return byteArrayOf(returnEdge)
+        val q = (yRatio.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255).toByte()
+        return byteArrayOf(returnEdge, q)
+    }
+
+    fun decodeEdgeEnter(payload: ByteArray): EdgeEnterPayload {
+        val edge = if (payload.isNotEmpty() && payload[0] == EDGE_RIGHT) EDGE_RIGHT else EDGE_LEFT
+        val ratio = if (payload.size >= 2) (payload[1].toInt() and 0xFF) / 255f else null
+        return EdgeEnterPayload(edge, ratio)
+    }
+
+    /**
+     * Nearest-corner hardware clamp + exact 1:1 jump reports for cursor entry alignment
+     * (caller sleeps ~42ms between the two reports so Android VelocityTracker resets to 1.0x).
+     */
+    fun computeSnapReports(
+        entryX: Int,
+        entryY: Int,
+        screenWidth: Int,
+        screenHeight: Int
+    ): Pair<ByteArray, ByteArray?> {
+        val w = screenWidth.coerceAtLeast(1)
+        val h = screenHeight.coerceAtLeast(1)
+        val tx = entryX.coerceIn(0, w - 1)
+        val ty = entryY.coerceIn(0, h - 1)
+
+        val snapRight = tx > w / 2
+        val snapBottom = ty > h / 2
+
+        val cornerDx = if (snapRight) 32767 else -32767
+        val cornerDy = if (snapBottom) 32767 else -32767
+        val cornerReport = encodeMouseReport(0, cornerDx, cornerDy)
+
+        val remX = if (snapRight) tx - (w - 1) else tx
+        val remY = if (snapBottom) ty - (h - 1) else ty
+        val jumpReport = if (remX != 0 || remY != 0) {
+            encodeMouseReport(0, remX, remY)
+        } else {
+            null
+        }
+        return cornerReport to jumpReport
     }
 
     fun encodeLong(value: Long): ByteArray {
@@ -187,8 +273,15 @@ object PadLinkProtocol {
         buf.putInt(UHID_CREATE2)
 
         val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
-        val copyLen = minOf(nameBytes.size, 127)
-        buf.put(nameBytes, 0, copyLen)
+        buf.put(nameBytes, 0, minOf(nameBytes.size, 127))
+
+        val physBytes = "padlink/uhid".toByteArray(StandardCharsets.US_ASCII)
+        buf.position(4 + 128)
+        buf.put(physBytes, 0, minOf(physBytes.size, 63))
+
+        val uniqBytes = "padlink-${productId.toString(16)}".toByteArray(StandardCharsets.US_ASCII)
+        buf.position(4 + 128 + 64)
+        buf.put(uniqBytes, 0, minOf(uniqBytes.size, 63))
 
         // Offset 4 + 128 (name) + 64 (phys) + 64 (uniq) = 260
         buf.position(260)
@@ -215,5 +308,40 @@ object PadLinkProtocol {
         buf.putShort(report.size.toShort())
         buf.put(report)
         return buf.array()
+    }
+
+    fun buildUhidDestroyReq(byteOrder: ByteOrder = ByteOrder.nativeOrder()): ByteArray {
+        return ByteBuffer.allocate(4).order(byteOrder).putInt(UHID_DESTROY).array()
+    }
+
+    /**
+     * Exact packed layout of struct uhid_event { __u32 type; struct uhid_get_report_reply_req; } (size=0).
+     */
+    fun buildUhidGetReportReply(
+        reqId: Int,
+        err: Short = UHID_ERR_IO,
+        byteOrder: ByteOrder = ByteOrder.nativeOrder()
+    ): ByteArray {
+        return ByteBuffer.allocate(12).order(byteOrder)
+            .putInt(UHID_GET_REPORT_REPLY)
+            .putInt(reqId)
+            .putShort(err)
+            .putShort(0.toShort())
+            .array()
+    }
+
+    /**
+     * Exact packed layout of struct uhid_event { __u32 type; struct uhid_set_report_reply_req; }.
+     */
+    fun buildUhidSetReportReply(
+        reqId: Int,
+        err: Short = 0.toShort(),
+        byteOrder: ByteOrder = ByteOrder.nativeOrder()
+    ): ByteArray {
+        return ByteBuffer.allocate(10).order(byteOrder)
+            .putInt(UHID_SET_REPORT_REPLY)
+            .putInt(reqId)
+            .putShort(err)
+            .array()
     }
 }

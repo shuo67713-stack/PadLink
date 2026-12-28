@@ -9,16 +9,23 @@ import androidx.annotation.Keep
 import com.padlink.app.IUhidService
 import com.padlink.app.protocol.PadLinkProtocol
 import java.io.FileDescriptor
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 
 /**
  * Runs inside the Shizuku privileged shell process (UID 2000).
- * Opens /dev/uhid directly to register kernel-level virtual mouse & keyboard.
+ * Opens /dev/uhid directly to register kernel-level virtual mouse & keyboard,
+ * drains kernel UHID events (GET_REPORT/SET_REPORT/OUTPUT) to avoid driver stalls,
+ * and destroys devices cleanly on shutdown.
  */
 @Keep
 class UhidUserService : IUhidService.Stub {
 
     companion object {
         private const val TAG = "PadLinkUhid"
+        // sizeof(struct uhid_event) in Linux UAPI (4 + 4376)
+        private const val UHID_EVENT_BUFFER_SIZE = 4380
+        private const val EVENTHUB_SETTLE_MS = 25L
     }
 
     private val lock = Any()
@@ -53,6 +60,7 @@ class UhidUserService : IUhidService.Stub {
             )
             Os.write(mFd, mCreate, 0, mCreate.size)
             mouseFd = mFd
+            spawnUhidDrainThread("PadLink-UhidMouseRd", mFd)
 
             val kFd = Os.open("/dev/uhid", OsConstants.O_RDWR, 0)
             val kCreate = PadLinkProtocol.buildUhidCreate2Req(
@@ -63,6 +71,10 @@ class UhidUserService : IUhidService.Stub {
             )
             Os.write(kFd, kCreate, 0, kCreate.size)
             keyboardFd = kFd
+            spawnUhidDrainThread("PadLink-UhidKbdRd", kFd)
+
+            // Let Android EventHub finish registering both HID nodes before first input arrives
+            runCatching { Thread.sleep(EVENTHUB_SETTLE_MS) }
 
             lastError = ""
             Log.i(TAG, "UHID mouse & keyboard opened (uid=${Os.getuid()}, pid=${Os.getpid()})")
@@ -115,6 +127,57 @@ class UhidUserService : IUhidService.Stub {
         }
     }
 
+    /**
+     * Drains kernel uhid_event frames and replies to synchronous GET_REPORT / SET_REPORT
+     * requests so the Linux HID core never stalls waiting on our virtual devices.
+     */
+    private fun spawnUhidDrainThread(threadName: String, fd: FileDescriptor) {
+        Thread({
+            val buf = ByteArray(UHID_EVENT_BUFFER_SIZE)
+            val byteOrder = ByteOrder.nativeOrder()
+            while (true) {
+                val n = try {
+                    Os.read(fd, buf, 0, buf.size)
+                } catch (e: ErrnoException) {
+                    if (e.errno == OsConstants.EINTR) continue
+                    break
+                } catch (_: Throwable) {
+                    break
+                }
+                if (n <= 0) break
+                if (n < 4) continue
+
+                val evType = ByteBuffer.wrap(buf, 0, 4).order(byteOrder).int
+                when (evType) {
+                    PadLinkProtocol.UHID_GET_REPORT -> {
+                        if (n >= 8) {
+                            val reqId = ByteBuffer.wrap(buf, 4, 4).order(byteOrder).int
+                            val reply = PadLinkProtocol.buildUhidGetReportReply(reqId, byteOrder = byteOrder)
+                            writeRawIfActive(fd, reply)
+                        }
+                    }
+                    PadLinkProtocol.UHID_SET_REPORT -> {
+                        if (n >= 8) {
+                            val reqId = ByteBuffer.wrap(buf, 4, 4).order(byteOrder).int
+                            val reply = PadLinkProtocol.buildUhidSetReportReply(reqId, err = 0.toShort(), byteOrder = byteOrder)
+                            writeRawIfActive(fd, reply)
+                        }
+                    }
+                }
+            }
+        }, threadName).apply {
+            isDaemon = true
+            start()
+        }
+    }
+
+    private fun writeRawIfActive(fd: FileDescriptor, bytes: ByteArray) {
+        synchronized(lock) {
+            if (fd !== mouseFd && fd !== keyboardFd) return
+            runCatching { Os.write(fd, bytes, 0, bytes.size) }
+        }
+    }
+
     private fun writeInputLocked(fd: FileDescriptor, report: ByteArray) {
         try {
             val req = PadLinkProtocol.buildUhidInput2Req(report)
@@ -126,14 +189,18 @@ class UhidUserService : IUhidService.Stub {
     }
 
     private fun closeLocked() {
+        val destroyReq = PadLinkProtocol.buildUhidDestroyReq()
+
         mouseFd?.let {
             runCatching { writeInputLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
+            runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
             runCatching { Os.close(it) }
         }
         mouseFd = null
 
         keyboardFd?.let {
             runCatching { writeInputLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
+            runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
             runCatching { Os.close(it) }
         }
         keyboardFd = null
