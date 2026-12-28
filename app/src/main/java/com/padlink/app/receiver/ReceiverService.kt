@@ -35,6 +35,8 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class ReceiverService : Service() {
 
@@ -44,7 +46,7 @@ class ReceiverService : Service() {
         private const val BIND_RETRY_INTERVAL_MS = 5000L
         private const val MAX_BIND_ATTEMPTS = 4
         private const val CLIENT_SO_TIMEOUT_MS = 6500
-        private const val SNAP_VELOCITY_RESET_MS = 42L
+        private const val SNAP_VELOCITY_RESET_MS = 45L
 
         @Volatile
         var isRunning: Boolean = false
@@ -63,6 +65,9 @@ class ReceiverService : Service() {
     private val detectorLock = Any()
     private val outputLock = Any()
     private val returnDetector = ReturnEdgeDetector()
+    private val clipboardSync = PadLinkProtocol.ClipboardSyncTracker()
+    private val alignGeneration = AtomicInteger(0)
+    private val pendingSnapRunnable = AtomicReference<Runnable?>(null)
 
     @Volatile
     private var uhidService: IUhidService? = null
@@ -272,6 +277,7 @@ class ReceiverService : Service() {
     private fun handleClient(client: Socket) {
         val remoteIp = client.inetAddress?.hostAddress ?: "unknown"
         updateStatus("已被主控端连线：$remoteIp")
+        clipboardSync.reset()
         try {
             val input = DataInputStream(BufferedInputStream(client.getInputStream(), 1024))
             val output = DataOutputStream(BufferedOutputStream(client.getOutputStream(), 1024))
@@ -288,8 +294,15 @@ class ReceiverService : Service() {
                                 returnDetector.onMouseDeltaX(dx, buttons, SystemClock.uptimeMillis())
                             }
                             if (shouldReturn) {
+                                cancelPendingSnap()
                                 runCatching { uhidService?.releaseAll() }
-                                mainHandler.post { returnEdgeOverlay?.hide() }
+                                mainHandler.post {
+                                    returnEdgeOverlay?.hide()
+                                    keepAliveOverlay?.setKeepScreenOn(false)
+                                }
+                                // Push changed receiver clipboard before MSG_RETURN_HOST so Host writes
+                                // it while HostControlActivity still owns window focus.
+                                syncReceiverClipboardToHost(output)
                                 synchronized(outputLock) {
                                     PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_RETURN_HOST, ByteArray(0))
                                 }
@@ -300,8 +313,13 @@ class ReceiverService : Service() {
                         runCatching { uhidService?.writeKeyboard(frame.payload) }
                     }
                     PadLinkProtocol.MSG_RELEASE_ALL -> {
+                        cancelPendingSnap()
                         runCatching { uhidService?.releaseAll() }
-                        mainHandler.post { returnEdgeOverlay?.hide() }
+                        mainHandler.post {
+                            returnEdgeOverlay?.hide()
+                            keepAliveOverlay?.setKeepScreenOn(false)
+                        }
+                        syncReceiverClipboardToHost(output)
                     }
                     PadLinkProtocol.MSG_EDGE_ENTER -> {
                         val enter = PadLinkProtocol.decodeEdgeEnter(frame.payload)
@@ -309,9 +327,10 @@ class ReceiverService : Service() {
                             returnDetector.onEnterRemote(enter.returnEdge, SystemClock.uptimeMillis())
                         }
                         if (enter.yRatio != null) {
-                            alignCursorToEntryEdge(enter.returnEdge, enter.yRatio)
+                            alignCursorToEntryEdgeAsync(enter.returnEdge, enter.yRatio)
                         }
                         mainHandler.post {
+                            keepAliveOverlay?.setKeepScreenOn(true)
                             if (Settings.canDrawOverlays(this)) {
                                 returnEdgeOverlay?.show(enter.returnEdge)
                             }
@@ -324,9 +343,17 @@ class ReceiverService : Service() {
                     }
                     PadLinkProtocol.MSG_CLIPBOARD -> {
                         val text = String(frame.payload, StandardCharsets.UTF_8)
-                        mainHandler.post {
-                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                            cm.setPrimaryClip(ClipData.newPlainText("PadLink", text))
+                        if (text.isNotEmpty()) {
+                            clipboardSync.recordRemoteReceived(text)
+                            val wroteViaShell = runCatching { uhidService?.writeClipboard(text) == true }.getOrDefault(false)
+                            if (!wroteViaShell) {
+                                mainHandler.post {
+                                    runCatching {
+                                        val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                        cm.setPrimaryClip(ClipData.newPlainText("PadLink", text))
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -334,7 +361,12 @@ class ReceiverService : Service() {
         } catch (_: Throwable) {
             // client disconnected or heartbeat watchdog timed out
         } finally {
-            mainHandler.post { returnEdgeOverlay?.hide() }
+            cancelPendingSnap()
+            clipboardSync.reset()
+            mainHandler.post {
+                returnEdgeOverlay?.hide()
+                keepAliveOverlay?.setKeepScreenOn(false)
+            }
             runCatching { uhidService?.releaseAll() }
             runCatching { client.close() }
             if (activeClient === client) {
@@ -347,13 +379,38 @@ class ReceiverService : Service() {
         }
     }
 
+    private fun syncReceiverClipboardToHost(output: DataOutputStream) {
+        val remoteText = runCatching { uhidService?.readClipboard() }.getOrNull()
+        val bytes = clipboardSync.prepareOutgoing(remoteText, force = false) ?: return
+        runCatching {
+            synchronized(outputLock) {
+                PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_CLIPBOARD, bytes)
+            }
+        }
+    }
+
+    private fun cancelPendingSnap() {
+        alignGeneration.incrementAndGet()
+        pendingSnapRunnable.getAndSet(null)?.let { mainHandler.removeCallbacks(it) }
+    }
+
     /**
-     * Snaps the virtual cursor to the matching receiver entry edge & vertical height using
-     * nearest-corner clamp + AOSP VelocityTracker stop-window reset (42ms) + exact 1:1 jump.
+     * Non-blocking cursor entry alignment: immediately clamps to the nearest corner, then
+     * schedules a density- & pointer-speed-scaled jump after AOSP's VelocityControl reset window
+     * so the TCP input loop never stalls and high-DPI tablets do not overshoot.
      */
-    private fun alignCursorToEntryEdge(returnEdge: Byte, yRatio: Float) {
+    private fun alignCursorToEntryEdgeAsync(returnEdge: Byte, yRatio: Float) {
+        cancelPendingSnap()
+        val gen = alignGeneration.get()
+
         val (w, h) = EdgeTriggerOverlay.getScreenSize(this)
-        val inset = maxOf(28, (12f * resources.displayMetrics.density).toInt())
+        val density = resources.displayMetrics.density.coerceAtLeast(1f)
+        val pointerSpeed = runCatching {
+            Settings.System.getInt(contentResolver, "pointer_speed", 0)
+        }.getOrDefault(0)
+        val pixelPerCount = PadLinkProtocol.computeCursorPixelPerCount(density, pointerSpeed)
+
+        val inset = maxOf(28, (16f * density).toInt())
         val entryX = if (returnEdge == PadLinkProtocol.EDGE_LEFT) {
             minOf(inset, w - 1)
         } else {
@@ -361,17 +418,22 @@ class ReceiverService : Service() {
         }
         val entryY = (yRatio * (h - 1)).toInt().coerceIn(0, h - 1)
 
-        val (cornerReport, jumpReport) = PadLinkProtocol.computeSnapReports(entryX, entryY, w, h)
+        val (cornerReport, jumpReport) = PadLinkProtocol.computeSnapReports(
+            entryX = entryX,
+            entryY = entryY,
+            screenWidth = w,
+            screenHeight = h,
+            pixelPerCount = pixelPerCount
+        )
         runCatching { uhidService?.writeMouse(cornerReport) }
         if (jumpReport != null && running.get()) {
-            try {
-                Thread.sleep(SNAP_VELOCITY_RESET_MS)
-            } catch (_: InterruptedException) {
-                return
+            val task = Runnable {
+                if (running.get() && alignGeneration.get() == gen) {
+                    runCatching { uhidService?.writeMouse(jumpReport) }
+                }
             }
-            if (running.get()) {
-                runCatching { uhidService?.writeMouse(jumpReport) }
-            }
+            pendingSnapRunnable.getAndSet(task)?.let { mainHandler.removeCallbacks(it) }
+            mainHandler.postDelayed(task, SNAP_VELOCITY_RESET_MS)
         }
     }
 
@@ -386,6 +448,7 @@ class ReceiverService : Service() {
         running.set(false)
         isRunning = false
         serviceBound = false
+        cancelPendingSnap()
         mainHandler.removeCallbacks(bindRetryRunnable)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeBinderReceivedListener(binderReceivedListener)

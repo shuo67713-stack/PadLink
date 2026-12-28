@@ -18,6 +18,8 @@ import android.view.WindowManager
 class KeepAliveOverlay(private val context: Context) {
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
     private var anchorView: View? = null
+    private var layoutParams: WindowManager.LayoutParams? = null
+    private var keepScreenOn: Boolean = false
 
     fun attach(): Boolean {
         if (anchorView != null) return true
@@ -34,14 +36,21 @@ class KeepAliveOverlay(private val context: Context) {
             WindowManager.LayoutParams.TYPE_PHONE
         }
 
+        val baseFlags = WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+            WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+        val flags = if (keepScreenOn) {
+            baseFlags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        } else {
+            baseFlags
+        }
+
         val params = WindowManager.LayoutParams(
             1,
             1,
             type,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
-                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.LEFT
@@ -50,11 +59,31 @@ class KeepAliveOverlay(private val context: Context) {
         return runCatching {
             windowManager.addView(view, params)
             anchorView = view
+            layoutParams = params
             true
         }.getOrDefault(false)
     }
 
+    /**
+     * Dynamically keeps the receiver screen awake while actively controlled by the host,
+     * and releases FLAG_KEEP_SCREEN_ON immediately upon returning so normal sleep resumes.
+     */
+    fun setKeepScreenOn(enabled: Boolean) {
+        if (keepScreenOn == enabled) return
+        keepScreenOn = enabled
+        val v = anchorView ?: return
+        val params = layoutParams ?: return
+        params.flags = if (enabled) {
+            params.flags or WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
+        } else {
+            params.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON.inv()
+        }
+        runCatching { windowManager.updateViewLayout(v, params) }
+    }
+
     fun detach() {
+        keepScreenOn = false
+        layoutParams = null
         val v = anchorView ?: return
         anchorView = null
         runCatching { windowManager.removeViewImmediate(v) }

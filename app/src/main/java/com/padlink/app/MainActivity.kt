@@ -34,7 +34,7 @@ class MainActivity : AppCompatActivity() {
 
     companion object {
         private const val SHIZUKU_REQ_CODE = 100
-        private const val PREF_NAME = "padlink_prefs"
+        private const val PREF_NAME = HostSessionService.PREF_NAME
         private const val KEY_LAST_IP = "last_ip"
         private const val KEY_CROSSING_EDGE = "crossing_edge"
     }
@@ -43,6 +43,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var overlayStatusText: TextView
     private lateinit var overlayPermBtn: Button
     private lateinit var edgeDirectionBtn: Button
+    private lateinit var sensitivityBtn: Button
+    private lateinit var scrollDirBtn: Button
     private lateinit var hostSessionPanel: LinearLayout
     private lateinit var hostSessionStatusText: TextView
     private lateinit var ipInput: EditText
@@ -90,7 +92,10 @@ class MainActivity : AppCompatActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val prefs = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         HostSessionService.crossingEdge = loadCrossingEdge()
+        HostSessionService.pointerSensitivity = prefs.getFloat(HostSessionService.KEY_SENSITIVITY, 1.0f).coerceIn(0.25f, 4.0f)
+        HostSessionService.naturalScroll = prefs.getBoolean(HostSessionService.KEY_NATURAL_SCROLL, false)
         setContentView(buildUi())
 
         Shizuku.addBinderReceivedListenerSticky(binderReceivedListener)
@@ -147,7 +152,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v2.1.1 双平板无缝键鼠"
+            text = "PadLink v2.2.0 双平板无缝键鼠"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
@@ -196,6 +201,25 @@ class MainActivity : AppCompatActivity() {
         hostActionRow.addView(scanBtn)
         hostActionRow.addView(edgeDirectionBtn)
         hostCard.addView(hostActionRow)
+
+        val hostTuningRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 14)
+        }
+        sensitivityBtn = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { cycleSensitivity() }
+        }
+        scrollDirBtn = Button(this).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = 16
+            }
+            setOnClickListener { toggleNaturalScroll() }
+        }
+        refreshTuningButtons()
+        hostTuningRow.addView(sensitivityBtn)
+        hostTuningRow.addView(scrollDirBtn)
+        hostCard.addView(hostTuningRow)
 
         // Active host session controls (hidden when disconnected)
         hostSessionPanel = LinearLayout(this).apply {
@@ -325,10 +349,10 @@ class MainActivity : AppCompatActivity() {
 
         root.addView(TextView(this).apply {
             text = "无缝跨屏用法（零投屏、纯键鼠直控）：\n" +
-                "1. 两台都开启「悬浮窗权限」（主控边缘划屏 + 被控防 ColorOS 后台冻结），同连 5GHz Wi-Fi 或热点。\n" +
+                "1. 两台都开启「悬浮窗权限」（主控边缘划屏 + 被控防 ColorOS 后台冻结与远控防息屏），同连 5GHz Wi-Fi 或热点。\n" +
                 "2. 被控端启动后展示二维码 → 主控端点「扫码直连」秒连。\n" +
                 "3. 主控平板直接回桌面正常用你的 App，鼠标划向边缘自动对齐高度穿到另一台（四角防误触、拖拽不误跳、完全不黑屏）。\n" +
-                "4. 往回划边 / 手指点主控屏 / Ctrl+Alt+Q（或 Space）秒切回；远控时按 Ctrl+Alt+V 一键推送剪贴板。"
+                "4. 往回划边 / 手指点主控屏 / Ctrl+Alt+Q（或 Space）秒切回；跨屏往返自动双向同步剪贴板，也可按 Ctrl+Alt+V 手动补发。"
             textSize = 13f
             setTextColor(Color.parseColor("#7D8590"))
             setPadding(8, 20, 8, 0)
@@ -417,6 +441,34 @@ class MainActivity : AppCompatActivity() {
         } else {
             "方向：← 往左边缘划出"
         }
+    }
+
+    private fun cycleSensitivity() {
+        val steps = HostSessionService.SENSITIVITY_STEPS
+        val current = HostSessionService.pointerSensitivity
+        val idx = steps.indexOfFirst { kotlin.math.abs(it - current) < 0.05f }
+        val next = steps[(idx + 1) % steps.size]
+        HostSessionService.pointerSensitivity = next
+        getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putFloat(HostSessionService.KEY_SENSITIVITY, next)
+            .apply()
+        refreshTuningButtons()
+    }
+
+    private fun toggleNaturalScroll() {
+        val next = !HostSessionService.naturalScroll
+        HostSessionService.naturalScroll = next
+        getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(HostSessionService.KEY_NATURAL_SCROLL, next)
+            .apply()
+        refreshTuningButtons()
+    }
+
+    private fun refreshTuningButtons() {
+        sensitivityBtn.text = String.format(Locale.US, "指针速度：%.1fx", HostSessionService.pointerSensitivity)
+        scrollDirBtn.text = if (HostSessionService.naturalScroll) "滚轮：自然(反向)" else "滚轮：标准"
     }
 
     private fun launchQrScanner() {

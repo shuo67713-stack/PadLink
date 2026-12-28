@@ -1,6 +1,9 @@
 package com.padlink.app.receiver
 
+import android.content.ClipData
 import android.content.Context
+import android.os.IBinder
+import android.os.IInterface
 import android.system.ErrnoException
 import android.system.Os
 import android.system.OsConstants
@@ -11,6 +14,7 @@ import com.padlink.app.protocol.PadLinkProtocol
 import java.io.FileDescriptor
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
 
 /**
  * Runs inside the Shizuku privileged shell process (UID 2000).
@@ -26,19 +30,98 @@ class UhidUserService : IUhidService.Stub {
         // sizeof(struct uhid_event) in Linux UAPI (4 + 4376)
         private const val UHID_EVENT_BUFFER_SIZE = 4380
         private const val EVENTHUB_SETTLE_MS = 25L
+        private const val UHID_INPUT2_HEADER_SIZE = 6
+
+        internal fun buildGetPrimaryClipArgs(
+            paramTypes: Array<Class<*>>,
+            pkg: String,
+            userId: Int,
+            deviceId: Int
+        ): Array<Any?>? {
+            return when (paramTypes.size) {
+                1 -> if (paramTypes[0] == String::class.java) arrayOf(pkg) else null
+                2 -> if (paramTypes[0] == String::class.java &&
+                    paramTypes[1] == Int::class.javaPrimitiveType
+                ) {
+                    arrayOf(pkg, userId)
+                } else null
+                3 -> if (paramTypes[0] == String::class.java &&
+                    paramTypes[1] == String::class.java &&
+                    paramTypes[2] == Int::class.javaPrimitiveType
+                ) {
+                    arrayOf(pkg, null, userId)
+                } else null
+                4 -> if (paramTypes[0] == String::class.java &&
+                    paramTypes[1] == String::class.java &&
+                    paramTypes[2] == Int::class.javaPrimitiveType &&
+                    paramTypes[3] == Int::class.javaPrimitiveType
+                ) {
+                    arrayOf(pkg, null, userId, deviceId)
+                } else null
+                else -> null
+            }
+        }
+
+        internal fun buildSetPrimaryClipArgs(
+            paramTypes: Array<Class<*>>,
+            clip: ClipData?,
+            pkg: String,
+            userId: Int,
+            deviceId: Int
+        ): Array<Any?>? {
+            return when (paramTypes.size) {
+                2 -> if (paramTypes[0] == ClipData::class.java &&
+                    paramTypes[1] == String::class.java
+                ) {
+                    arrayOf(clip, pkg)
+                } else null
+                3 -> if (paramTypes[0] == ClipData::class.java &&
+                    paramTypes[1] == String::class.java &&
+                    paramTypes[2] == Int::class.javaPrimitiveType
+                ) {
+                    arrayOf(clip, pkg, userId)
+                } else null
+                4 -> if (paramTypes[0] == ClipData::class.java &&
+                    paramTypes[1] == String::class.java &&
+                    paramTypes[2] == String::class.java &&
+                    paramTypes[3] == Int::class.javaPrimitiveType
+                ) {
+                    arrayOf(clip, pkg, null, userId)
+                } else null
+                5 -> if (paramTypes[0] == ClipData::class.java &&
+                    paramTypes[1] == String::class.java &&
+                    paramTypes[2] == String::class.java &&
+                    paramTypes[3] == Int::class.javaPrimitiveType &&
+                    paramTypes[4] == Int::class.javaPrimitiveType
+                ) {
+                    arrayOf(clip, pkg, null, userId, deviceId)
+                } else null
+                else -> null
+            }
+        }
     }
 
     private val lock = Any()
+    private val clipboardLock = Any()
+    private val serviceContext: Context?
     private var mouseFd: FileDescriptor? = null
     private var keyboardFd: FileDescriptor? = null
+    private var clipboardService: Any? = null
     private var lastError: String = ""
 
-    @Keep
-    constructor()
+    // Pre-allocated UHID_INPUT2 packets (guarded by lock) to eliminate hot-path heap churn
+    private val mouseInputBuf = PadLinkProtocol.buildUhidInput2Req(PadLinkProtocol.EMPTY_MOUSE_REPORT)
+    private val keyboardInputBuf = PadLinkProtocol.buildUhidInput2Req(PadLinkProtocol.EMPTY_KEYBOARD_REPORT)
 
     @Keep
-    @Suppress("UNUSED_PARAMETER")
-    constructor(context: Context)
+    constructor() {
+        serviceContext = null
+    }
+
+    @Keep
+    constructor(context: Context) {
+        serviceContext = context
+    }
 
     override fun destroy() {
         closeDevices()
@@ -91,7 +174,7 @@ class UhidUserService : IUhidService.Stub {
         if (report == null || report.size != PadLinkProtocol.MOUSE_REPORT_SIZE) return
         synchronized(lock) {
             val fd = mouseFd ?: return
-            writeInputLocked(fd, report)
+            writeMouseLocked(fd, report)
         }
     }
 
@@ -99,14 +182,14 @@ class UhidUserService : IUhidService.Stub {
         if (report == null || report.size != PadLinkProtocol.KEYBOARD_REPORT_SIZE) return
         synchronized(lock) {
             val fd = keyboardFd ?: return
-            writeInputLocked(fd, report)
+            writeKeyboardLocked(fd, report)
         }
     }
 
     override fun releaseAll() {
         synchronized(lock) {
-            mouseFd?.let { writeInputLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
-            keyboardFd?.let { writeInputLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
+            mouseFd?.let { writeMouseLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
+            keyboardFd?.let { writeKeyboardLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
         }
     }
 
@@ -125,6 +208,86 @@ class UhidUserService : IUhidService.Stub {
         } else {
             "UHID 未启动 (uid=${Os.getuid()})"
         }
+    }
+
+    override fun readClipboard(): String? {
+        synchronized(clipboardLock) {
+            val svc = getClipboardInterfaceLocked() ?: return null
+            val userId = 0
+            val defaultDeviceId = 0
+            val pkgCandidates = clipboardPackageCandidates()
+            val methods = svc.javaClass.methods.filter { it.name == "getPrimaryClip" }
+            for (pkg in pkgCandidates) {
+                for (method in methods) {
+                    val args = buildGetPrimaryClipArgs(method.parameterTypes, pkg, userId, defaultDeviceId)
+                        ?: continue
+                    try {
+                        val clip = method.invoke(svc, *args) as? ClipData ?: return null
+                        if (clip.itemCount <= 0) return null
+                        val item = clip.getItemAt(0) ?: return null
+                        val text = item.text?.toString()
+                            ?: serviceContext?.let { runCatching { item.coerceToText(it)?.toString() }.getOrNull() }
+                            ?: return null
+                        if (text.isEmpty()) return null
+                        val utf8 = text.toByteArray(StandardCharsets.UTF_8)
+                        return if (utf8.size <= PadLinkProtocol.MAX_PAYLOAD_SIZE) text else null
+                    } catch (_: Throwable) {
+                        // Try next package identity or Android API overload
+                    }
+                }
+            }
+            return null
+        }
+    }
+
+    override fun writeClipboard(text: String?): Boolean {
+        synchronized(clipboardLock) {
+            if (text.isNullOrEmpty()) return false
+            val svc = getClipboardInterfaceLocked() ?: return false
+            val clip = ClipData.newPlainText("PadLink", text)
+            val userId = 0
+            val defaultDeviceId = 0
+            val pkgCandidates = clipboardPackageCandidates()
+            val methods = svc.javaClass.methods.filter { it.name == "setPrimaryClip" }
+            for (pkg in pkgCandidates) {
+                for (method in methods) {
+                    val args = buildSetPrimaryClipArgs(method.parameterTypes, clip, pkg, userId, defaultDeviceId)
+                        ?: continue
+                    try {
+                        method.invoke(svc, *args)
+                        return true
+                    } catch (_: Throwable) {
+                        // Try next package identity or Android API overload
+                    }
+                }
+            }
+            return false
+        }
+    }
+
+    private fun clipboardPackageCandidates(): Array<String> {
+        return if (Os.getuid() == 0) {
+            arrayOf("android", "com.android.shell")
+        } else {
+            arrayOf("com.android.shell", "android")
+        }
+    }
+
+    private fun getClipboardInterfaceLocked(): Any? {
+        val cached = clipboardService
+        if (cached != null) {
+            val alive = (cached as? IInterface)?.asBinder()?.isBinderAlive ?: true
+            if (alive) return cached
+            clipboardService = null
+        }
+        return runCatching {
+            val sm = Class.forName("android.os.ServiceManager")
+            val getService = sm.getMethod("getService", String::class.java)
+            val binder = getService.invoke(null, "clipboard") as? IBinder ?: return@runCatching null
+            val stub = Class.forName("android.content.IClipboard\$Stub")
+            val asInterface = stub.getMethod("asInterface", IBinder::class.java)
+            asInterface.invoke(null, binder)?.also { clipboardService = it }
+        }.getOrNull()
     }
 
     /**
@@ -178,13 +341,23 @@ class UhidUserService : IUhidService.Stub {
         }
     }
 
-    private fun writeInputLocked(fd: FileDescriptor, report: ByteArray) {
+    private fun writeMouseLocked(fd: FileDescriptor, report: ByteArray) {
         try {
-            val req = PadLinkProtocol.buildUhidInput2Req(report)
-            Os.write(fd, req, 0, req.size)
+            System.arraycopy(report, 0, mouseInputBuf, UHID_INPUT2_HEADER_SIZE, PadLinkProtocol.MOUSE_REPORT_SIZE)
+            Os.write(fd, mouseInputBuf, 0, mouseInputBuf.size)
         } catch (e: ErrnoException) {
             lastError = "Write failed: ${e.message}"
-            Log.w(TAG, "UHID write error", e)
+            Log.w(TAG, "UHID mouse write error", e)
+        }
+    }
+
+    private fun writeKeyboardLocked(fd: FileDescriptor, report: ByteArray) {
+        try {
+            System.arraycopy(report, 0, keyboardInputBuf, UHID_INPUT2_HEADER_SIZE, PadLinkProtocol.KEYBOARD_REPORT_SIZE)
+            Os.write(fd, keyboardInputBuf, 0, keyboardInputBuf.size)
+        } catch (e: ErrnoException) {
+            lastError = "Write failed: ${e.message}"
+            Log.w(TAG, "UHID keyboard write error", e)
         }
     }
 
@@ -192,14 +365,14 @@ class UhidUserService : IUhidService.Stub {
         val destroyReq = PadLinkProtocol.buildUhidDestroyReq()
 
         mouseFd?.let {
-            runCatching { writeInputLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
+            runCatching { writeMouseLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
             runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
             runCatching { Os.close(it) }
         }
         mouseFd = null
 
         keyboardFd?.let {
-            runCatching { writeInputLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
+            runCatching { writeKeyboardLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
             runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
             runCatching { Os.close(it) }
         }

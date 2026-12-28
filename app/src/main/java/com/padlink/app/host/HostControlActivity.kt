@@ -18,8 +18,9 @@ import android.widget.TextView
 import androidx.appcompat.app.AppCompatActivity
 import com.padlink.app.protocol.HidKeyboardState
 import com.padlink.app.protocol.InputDeviceFilter
+import com.padlink.app.protocol.MousePacket
 import com.padlink.app.protocol.PadLinkProtocol
-import kotlin.math.truncate
+import com.padlink.app.protocol.PointerMotionProcessor
 
 /**
  * 100% transparent, zero-animation pointer-capture Activity (zero screen sharing).
@@ -38,22 +39,55 @@ class HostControlActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_HOST_NAME = "host_name"
         const val EXTRA_CROSSING_EDGE = "crossing_edge"
+        private const val CAPTURE_RETRY_MS = 160L
+        private const val CAPTURE_ACQUIRE_TIMEOUT_MS = 1800L
     }
 
     private lateinit var capturePad: CaptureRootView
+    private lateinit var edgeGlow: View
     private lateinit var pillHint: TextView
-    private var defaultHintText: String = ""
 
     private var inputManager: InputManager? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val keyboardState = HidKeyboardState()
-    private var residualDx = 0f
-    private var residualDy = 0f
-    private var residualVScroll = 0f
-    private var residualHScroll = 0f
-    private var lastButtons = 0
+    private val pointerProcessor = PointerMotionProcessor()
     private var exiting = false
+    private var everFocused = false
     private var everCaptured = false
+    private var hostClipSynced = false
+
+    private val captureRetryRunnable = Runnable {
+        if (!exiting && !everCaptured && hasWindowFocus() && ::capturePad.isInitialized) {
+            capturePad.requestFocus()
+            capturePad.requestPointerCapture()
+        }
+    }
+
+    private val captureTimeoutRunnable = Runnable {
+        if (!exiting && !everCaptured) {
+            exitToHost()
+        }
+    }
+
+    private val pillHideRunnable = Runnable {
+        if (!exiting && ::pillHint.isInitialized) {
+            pillHint.animate()
+                .alpha(0f)
+                .setDuration(320L)
+                .withEndAction {
+                    if (!exiting && ::pillHint.isInitialized) {
+                        pillHint.visibility = View.GONE
+                    }
+                }
+                .start()
+        }
+    }
+
+    private val edgeGlowDimRunnable = Runnable {
+        if (!exiting && ::edgeGlow.isInitialized) {
+            edgeGlow.animate().alpha(0.22f).setDuration(550L).start()
+        }
+    }
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
         override fun onInputDeviceAdded(deviceId: Int) = Unit
@@ -93,8 +127,12 @@ class HostControlActivity : AppCompatActivity() {
             .ifBlank { HostSessionService.targetDisplayName.ifBlank { "另一台平板" } }
         val crossingEdge = intent.getByteExtra(EXTRA_CROSSING_EDGE, HostSessionService.crossingEdge)
 
+        pointerProcessor.sensitivity = HostSessionService.pointerSensitivity
+        pointerProcessor.naturalScroll = HostSessionService.naturalScroll
+
         setContentView(buildTransparentOverlayUi(targetName, crossingEdge))
         setupPointerCapture()
+        mainHandler.postDelayed(captureTimeoutRunnable, CAPTURE_ACQUIRE_TIMEOUT_MS)
 
         inputManager = getSystemService(Context.INPUT_SERVICE) as? InputManager
         inputManager?.registerInputDeviceListener(inputDeviceListener, mainHandler)
@@ -112,25 +150,25 @@ class HostControlActivity : AppCompatActivity() {
             isFocusableInTouchMode = true
         }
 
-        // Subtle 3dp edge glow bar on the crossed side (does not block screen content)
-        val edgeGlow = View(this).apply {
-            setBackgroundColor(Color.parseColor("#884D9EFF"))
+        // Ultra-subtle 2dp edge glow that dims softly so frequent crossings stay clean and unobtrusive
+        edgeGlow = View(this).apply {
+            setBackgroundColor(Color.parseColor("#AA4D9EFF"))
+            alpha = 0.85f
             layoutParams = FrameLayout.LayoutParams(
-                maxOf(6, (3f * density).toInt()),
+                maxOf(4, (2f * density).toInt()),
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 if (crossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
             )
         }
         root.addView(edgeGlow)
+        mainHandler.postDelayed(edgeGlowDimRunnable, 650L)
 
-        // Compact floating pill that fades softly after 1.8s so reading/video stays clean
+        // Compact floating pill shown only on the first crossing per session (or on manual feedback)
         val pillBg = GradientDrawable().apply {
             setColor(Color.parseColor("#B8141820"))
-            cornerRadius = 20f * density
+            cornerRadius = 18f * density
         }
-        defaultHintText = "正在直控 $targetName · 往回划 / 点屏 / Ctrl+Alt+Q 切回 · Ctrl+Alt+V 发剪贴板"
         pillHint = TextView(this).apply {
-            text = defaultHintText
             setTextColor(Color.parseColor("#E6EDF3"))
             textSize = 12f
             background = pillBg
@@ -144,35 +182,27 @@ class HostControlActivity : AppCompatActivity() {
             ).apply {
                 topMargin = (14f * density).toInt()
             }
+            visibility = View.GONE
         }
         root.addView(pillHint)
-        schedulePillFade()
+
+        if (!HostSessionService.hasShownCaptureHint) {
+            HostSessionService.hasShownCaptureHint = true
+            flashPillMessage("直控 $targetName · 往回划 / 点屏 / Ctrl+Alt+Q 切回（双向剪贴板已开启）", durationMs = 2000L)
+        }
 
         capturePad = root
         return root
     }
 
-    private fun schedulePillFade() {
-        pillHint.animate().cancel()
-        pillHint.alpha = 1f
-        pillHint.postDelayed({
-            if (!exiting) {
-                pillHint.animate().alpha(0.16f).setDuration(400L).start()
-            }
-        }, 1800L)
-    }
-
-    private fun flashPillMessage(msg: String) {
+    private fun flashPillMessage(msg: String, durationMs: Long = 1200L) {
         if (!::pillHint.isInitialized || exiting) return
-        pillHint.text = msg
+        mainHandler.removeCallbacks(pillHideRunnable)
         pillHint.animate().cancel()
-        pillHint.alpha = 1f
-        pillHint.postDelayed({
-            if (!exiting) {
-                pillHint.text = defaultHintText
-                pillHint.animate().alpha(0.16f).setDuration(400L).start()
-            }
-        }, 1400L)
+        pillHint.text = msg
+        pillHint.alpha = 0.94f
+        pillHint.visibility = View.VISIBLE
+        mainHandler.postDelayed(pillHideRunnable, durationMs)
     }
 
     private fun setupPointerCapture() {
@@ -201,9 +231,18 @@ class HostControlActivity : AppCompatActivity() {
         super.onWindowFocusChanged(hasFocus)
         if (exiting) return
         if (hasFocus) {
+            everFocused = true
+            if (!hostClipSynced) {
+                hostClipSynced = true
+                HostSessionService.sendLocalClipboard(this, force = false)
+            }
             capturePad.requestFocus()
             capturePad.requestPointerCapture()
-        } else if (everCaptured) {
+            if (!everCaptured) {
+                mainHandler.removeCallbacks(captureRetryRunnable)
+                mainHandler.postDelayed(captureRetryRunnable, CAPTURE_RETRY_MS)
+            }
+        } else if (everCaptured || everFocused) {
             exitToHost()
         }
     }
@@ -212,6 +251,8 @@ class HostControlActivity : AppCompatActivity() {
         super.onPointerCaptureChanged(hasCapture)
         if (hasCapture) {
             everCaptured = true
+            mainHandler.removeCallbacks(captureRetryRunnable)
+            mainHandler.removeCallbacks(captureTimeoutRunnable)
         } else if (!exiting && everCaptured) {
             sendReleaseAll()
             exitToHost()
@@ -231,59 +272,122 @@ class HostControlActivity : AppCompatActivity() {
         if (!InputDeviceFilter.isAllowedMouseEvent(event.source, tool)) return
 
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
-            if (lastButtons != 0) {
-                lastButtons = 0
-                enqueueMouse(0, 0, 0, 0, 0)
-            }
+            pointerProcessor.onCancel()?.let(::emitMousePacket)
             return
         }
 
         val buttons = mapButtons(event.buttonState)
+        if (InputDeviceFilter.isAbsoluteTouchpadEvent(event.source)) {
+            handleCapturedTouchpad(event, buttons)
+        } else {
+            handleCapturedRelativeMouse(event, buttons)
+        }
+    }
 
+    private fun handleCapturedRelativeMouse(event: MotionEvent, buttons: Int) {
         when (event.actionMasked) {
             MotionEvent.ACTION_MOVE,
-            MotionEvent.ACTION_HOVER_MOVE -> {
-                residualDx += event.getAxisValue(MotionEvent.AXIS_X)
-                residualDy += event.getAxisValue(MotionEvent.AXIS_Y)
-                flushPointerDelta(buttons)
-            }
-
+            MotionEvent.ACTION_HOVER_MOVE,
             MotionEvent.ACTION_BUTTON_PRESS,
             MotionEvent.ACTION_BUTTON_RELEASE,
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_UP -> {
-                if (buttons != lastButtons) {
-                    lastButtons = buttons
-                    enqueueMouse(buttons, 0, 0, 0, 0)
+                var dx = 0f
+                var dy = 0f
+                if (event.pointerCount > 0) {
+                    val historySize = event.historySize
+                    for (i in 0 until historySize) {
+                        dx += event.getHistoricalAxisValue(MotionEvent.AXIS_X, i)
+                        dy += event.getHistoricalAxisValue(MotionEvent.AXIS_Y, i)
+                    }
+                    dx += event.getAxisValue(MotionEvent.AXIS_X)
+                    dy += event.getAxisValue(MotionEvent.AXIS_Y)
                 }
+                pointerProcessor.onRelativeMove(dx, dy, buttons)?.let(::emitMousePacket)
             }
 
             MotionEvent.ACTION_SCROLL -> {
-                residualVScroll += event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-                residualHScroll += event.getAxisValue(MotionEvent.AXIS_HSCROLL)
-                val v = consumeScrollResidual(residualVScroll).also { residualVScroll -= it }
-                val h = consumeScrollResidual(residualHScroll).also { residualHScroll -= it }
-                if (v != 0 || h != 0) {
-                    enqueueMouse(lastButtons, 0, 0, v, h)
-                }
+                handleScrollEvent(event, buttons)
             }
         }
     }
 
-    private fun flushPointerDelta(buttons: Int) {
-        val buttonsChanged = buttons != lastButtons
-        lastButtons = buttons
+    private fun handleCapturedTouchpad(event: MotionEvent, buttons: Int) {
+        when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (event.pointerCount > 0) {
+                    pointerProcessor.onTouchpadSingleDown(
+                        event.getPointerId(0),
+                        event.getX(0),
+                        event.getY(0),
+                        buttons
+                    )?.let(::emitMousePacket)
+                }
+            }
 
-        val dx = truncate(residualDx).toInt().coerceIn(-32767, 32767)
-        val dy = truncate(residualDy).toInt().coerceIn(-32767, 32767)
-        residualDx -= dx
-        residualDy -= dy
+            MotionEvent.ACTION_MOVE -> {
+                val scale = PointerMotionProcessor.computeTouchpadScale(
+                    event.device?.getMotionRange(MotionEvent.AXIS_X, event.source)?.range
+                )
+                when (event.pointerCount) {
+                    1 -> pointerProcessor.onTouchpadSingleMove(
+                        event.getPointerId(0),
+                        event.getX(0),
+                        event.getY(0),
+                        scale,
+                        buttons
+                    )?.let(::emitMousePacket)
 
-        if (dx == 0 && dy == 0 && !buttonsChanged) return
-        enqueueMouse(buttons, dx, dy, 0, 0)
+                    2 -> {
+                        val avgX = (event.getX(0) + event.getX(1)) * 0.5f
+                        val avgY = (event.getY(0) + event.getY(1)) * 0.5f
+                        pointerProcessor.onTouchpadTwoFingerMove(
+                            avgX,
+                            avgY,
+                            scale * PointerMotionProcessor.TOUCHPAD_SCROLL_FACTOR,
+                            buttons
+                        )?.let(::emitMousePacket)
+                    }
+
+                    else -> pointerProcessor.onTouchpadPointerReset(buttons)?.let(::emitMousePacket)
+                }
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN,
+            MotionEvent.ACTION_POINTER_UP,
+            MotionEvent.ACTION_UP -> {
+                pointerProcessor.onTouchpadPointerReset(buttons)?.let(::emitMousePacket)
+            }
+
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE -> {
+                pointerProcessor.onButtonsOnly(buttons)?.let(::emitMousePacket)
+            }
+
+            MotionEvent.ACTION_SCROLL -> {
+                handleScrollEvent(event, buttons)
+            }
+        }
     }
 
-    private fun consumeScrollResidual(value: Float): Int = truncate(value).toInt().coerceIn(-127, 127)
+    private fun handleScrollEvent(event: MotionEvent, buttons: Int) {
+        var vscroll = 0f
+        var hscroll = 0f
+        if (event.pointerCount > 0) {
+            val historySize = event.historySize
+            for (i in 0 until historySize) {
+                vscroll += event.getHistoricalAxisValue(MotionEvent.AXIS_VSCROLL, i)
+                hscroll += event.getHistoricalAxisValue(MotionEvent.AXIS_HSCROLL, i)
+            }
+            vscroll += event.getAxisValue(MotionEvent.AXIS_VSCROLL)
+            hscroll += event.getAxisValue(MotionEvent.AXIS_HSCROLL)
+        }
+        pointerProcessor.onScroll(vscroll, hscroll, buttons)?.let(::emitMousePacket)
+    }
+
+    private fun emitMousePacket(packet: MousePacket) {
+        enqueueMouse(packet.buttons, packet.dx, packet.dy, packet.vscroll, packet.hscroll)
+    }
 
     private fun mapButtons(buttonState: Int): Int {
         var mask = 0
@@ -349,11 +453,7 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     private fun sendReleaseAll() {
-        lastButtons = 0
-        residualDx = 0f
-        residualDy = 0f
-        residualVScroll = 0f
-        residualHScroll = 0f
+        pointerProcessor.reset()
         val emptyKb = keyboardState.reset()
         HostSessionService.sendFrame(PadLinkProtocol.MSG_KEYBOARD, emptyKb)
         HostSessionService.sendFrame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.EMPTY_MOUSE_REPORT)
@@ -363,6 +463,7 @@ class HostControlActivity : AppCompatActivity() {
     private fun exitToHost() {
         if (exiting) return
         exiting = true
+        mainHandler.removeCallbacksAndMessages(null)
         HostSessionService.onRemoteReturnRequested = null
         sendReleaseAll()
         runCatching {
@@ -390,6 +491,7 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         runCatching { inputManager?.unregisterInputDeviceListener(inputDeviceListener) }
         if (!exiting) {
             exiting = true

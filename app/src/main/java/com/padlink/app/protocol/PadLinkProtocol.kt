@@ -5,6 +5,8 @@ import java.io.DataOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
+import kotlin.math.pow
+import kotlin.math.roundToInt
 
 /**
  * Single source of truth for PadLink wire framing, HID descriptors, and Linux UHID packets.
@@ -218,19 +220,32 @@ object PadLinkProtocol {
     }
 
     /**
-     * Nearest-corner hardware clamp + exact 1:1 jump reports for cursor entry alignment
-     * (caller sleeps ~42ms between the two reports so Android VelocityTracker resets to 1.0x).
+     * Estimates Android CursorInputMapper pixels moved per raw HID count from display density
+     * and system pointer_speed (-7..+7), preventing high-DPI cursor overshoot on edge entry.
+     */
+    fun computeCursorPixelPerCount(density: Float, pointerSpeed: Int = 0): Float {
+        val safeDensity = density.coerceAtLeast(1f)
+        val clampedSpeed = pointerSpeed.coerceIn(-7, 7)
+        val speedFactor = 2.0.pow(clampedSpeed / 4.0).toFloat()
+        return (safeDensity * speedFactor).coerceIn(0.5f, 8.0f)
+    }
+
+    /**
+     * Nearest-corner hardware clamp + density-scaled jump reports for cursor entry alignment
+     * (caller waits ~45ms asynchronously between the two reports so Android VelocityControl resets).
      */
     fun computeSnapReports(
         entryX: Int,
         entryY: Int,
         screenWidth: Int,
-        screenHeight: Int
+        screenHeight: Int,
+        pixelPerCount: Float = 1f
     ): Pair<ByteArray, ByteArray?> {
         val w = screenWidth.coerceAtLeast(1)
         val h = screenHeight.coerceAtLeast(1)
         val tx = entryX.coerceIn(0, w - 1)
         val ty = entryY.coerceIn(0, h - 1)
+        val scale = pixelPerCount.coerceAtLeast(0.1f)
 
         val snapRight = tx > w / 2
         val snapBottom = ty > h / 2
@@ -239,14 +254,46 @@ object PadLinkProtocol {
         val cornerDy = if (snapBottom) 32767 else -32767
         val cornerReport = encodeMouseReport(0, cornerDx, cornerDy)
 
-        val remX = if (snapRight) tx - (w - 1) else tx
-        val remY = if (snapBottom) ty - (h - 1) else ty
+        val rawRemX = if (snapRight) tx - (w - 1) else tx
+        val rawRemY = if (snapBottom) ty - (h - 1) else ty
+        val remX = (rawRemX / scale).roundToInt().coerceIn(-32767, 32767)
+        val remY = (rawRemY / scale).roundToInt().coerceIn(-32767, 32767)
         val jumpReport = if (remX != 0 || remY != 0) {
             encodeMouseReport(0, remX, remY)
         } else {
             null
         }
         return cornerReport to jumpReport
+    }
+
+    /**
+     * Thread-safe deduplicator for bidirectional automatic clipboard sync so identical text
+     * never ping-pongs across edges while manual force-sends always transmit.
+     */
+    class ClipboardSyncTracker {
+        private var lastSyncedText: String? = null
+
+        @Synchronized
+        fun reset() {
+            lastSyncedText = null
+        }
+
+        @Synchronized
+        fun recordRemoteReceived(text: String) {
+            if (text.isNotEmpty()) {
+                lastSyncedText = text
+            }
+        }
+
+        @Synchronized
+        fun prepareOutgoing(text: String?, force: Boolean = false): ByteArray? {
+            if (text.isNullOrEmpty()) return null
+            if (!force && text == lastSyncedText) return null
+            val bytes = text.toByteArray(StandardCharsets.UTF_8)
+            if (bytes.size > MAX_PAYLOAD_SIZE) return null
+            lastSyncedText = text
+            return bytes
+        }
     }
 
     fun encodeLong(value: Long): ByteArray {

@@ -1,5 +1,6 @@
 package com.padlink.app
 
+import android.content.ClipData
 import android.content.Intent
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -9,9 +10,12 @@ import com.padlink.app.net.LanDiscovery
 import com.padlink.app.net.QrPairing
 import com.padlink.app.protocol.HidKeyMapper
 import com.padlink.app.protocol.HidKeyboardState
+import com.padlink.app.protocol.HostEdgeGate
 import com.padlink.app.protocol.InputDeviceFilter
 import com.padlink.app.protocol.PadLinkProtocol
+import com.padlink.app.protocol.PointerMotionProcessor
 import com.padlink.app.protocol.ReturnEdgeDetector
+import com.padlink.app.receiver.UhidUserService
 import com.padlink.app.ui.EdgeTriggerOverlay
 import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
@@ -332,5 +336,196 @@ class ProtocolAndHidTest {
         assertTrue(captureBlock.contains("android:taskAffinity=\"\""))
         assertTrue(captureBlock.contains("android:excludeFromRecents=\"true\""))
         assertTrue(captureBlock.contains("android:autoRemoveFromRecents=\"true\""))
+    }
+
+    @Test
+    fun pointerMotionProcessorPreservesFractionalResidualsSensitivityAndScrollPolarity() {
+        val proc = PointerMotionProcessor(sensitivity = 1.5f, naturalScroll = false)
+
+        // Sub-pixel residual accumulation across two micro-moves
+        val p1 = proc.onRelativeMove(0.5f, 0.5f, buttons = 0) // 0.75 -> truncated 0
+        assertNull(p1)
+        val p2 = proc.onRelativeMove(0.5f, 0.5f, buttons = 0) // 1.50 -> emits 1, residual 0.5
+        assertNotNull(p2)
+        assertEquals(1, p2!!.dx)
+        assertEquals(1, p2.dy)
+
+        // Button press with attached movement emits combined packet in one frame
+        val clickMove = proc.onRelativeMove(2f, -4f, buttons = 1)
+        assertNotNull(clickMove)
+        assertEquals(1, clickMove!!.buttons)
+        assertEquals(3, clickMove.dx)
+        assertEquals(-5, clickMove.dy)
+
+        // Standard vs natural scroll polarity
+        val stdScroll = proc.onScroll(rawVScroll = 2f, rawHScroll = -1f, buttons = 1)
+        assertNotNull(stdScroll)
+        assertEquals(2, stdScroll!!.vscroll)
+        assertEquals(-1, stdScroll.hscroll)
+
+        proc.naturalScroll = true
+        val natScroll = proc.onScroll(rawVScroll = 2f, rawHScroll = -1f, buttons = 1)
+        assertNotNull(natScroll)
+        assertEquals(-2, natScroll!!.vscroll)
+        assertEquals(1, natScroll.hscroll)
+
+        // Cancel clears held buttons
+        val cancelled = proc.onCancel()
+        assertNotNull(cancelled)
+        assertEquals(0, cancelled!!.buttons)
+        assertNull(proc.onCancel())
+    }
+
+    @Test
+    fun pointerMotionProcessorConvertsAbsoluteTouchpadWithoutCursorJumps() {
+        assertTrue(InputDeviceFilter.isAbsoluteTouchpadEvent(InputDevice.SOURCE_TOUCHPAD))
+        assertFalse(InputDeviceFilter.isAbsoluteTouchpadEvent(InputDevice.SOURCE_MOUSE_RELATIVE))
+        assertFalse(InputDeviceFilter.isAbsoluteTouchpadEvent(InputDevice.SOURCE_MOUSE))
+
+        val proc = PointerMotionProcessor(sensitivity = 1.0f, naturalScroll = false)
+        val scale = PointerMotionProcessor.computeTouchpadScale(2400f) // 0.5f
+        assertEquals(0.5f, scale, 0.001f)
+
+        // Finger landing at absolute (1800, 900) must NOT emit a flying cursor jump
+        assertNull(proc.onTouchpadSingleDown(pointerId = 0, x = 1800f, y = 900f, buttons = 0))
+
+        // Dragging +20, -10 on 2400-wide pad scales to +10, -5
+        val move = proc.onTouchpadSingleMove(pointerId = 0, x = 1820f, y = 890f, touchpadScale = scale, buttons = 0)
+        assertNotNull(move)
+        assertEquals(10, move!!.dx)
+        assertEquals(-5, move.dy)
+
+        // Transitioning to 2-finger scroll anchors cleanly without jump, then scrolls
+        assertNull(proc.onTouchpadTwoFingerMove(avgX = 1000f, avgY = 500f, scrollScale = 0.05f, buttons = 0))
+        val scroll = proc.onTouchpadTwoFingerMove(avgX = 1000f, avgY = 460f, scrollScale = 0.05f, buttons = 0)
+        assertNotNull(scroll)
+        assertEquals(-2, scroll!!.vscroll)
+        assertEquals(0, scroll.dx)
+
+        // Lifting back to 1 finger re-anchors without jumping
+        assertNull(proc.onTouchpadPointerReset(buttons = 0))
+        assertNull(proc.onTouchpadSingleMove(pointerId = 1, x = 300f, y = 200f, touchpadScale = scale, buttons = 0))
+        val afterReanchor = proc.onTouchpadSingleMove(pointerId = 1, x = 310f, y = 204f, touchpadScale = scale, buttons = 0)
+        assertNotNull(afterReanchor)
+        assertEquals(5, afterReanchor!!.dx)
+        assertEquals(2, afterReanchor.dy)
+    }
+
+    @Test
+    fun hostEdgeGatePreventsBounceBackWithoutSwallowingFreshCrossings() {
+        val gate = HostEdgeGate(returnCooldownMs = 650L)
+
+        // 1) Non-edge entry (button): first edge crossing after cooldown works immediately
+        gate.onCaptureExited(nowMs = 1000L, enteredByEdge = false)
+        assertFalse(gate.onEdgeHover(inEdge = true, nowMs = 1200L)) // cooldown active
+        assertTrue(gate.onEdgeHover(inEdge = true, nowMs = 1700L))  // first hit works!
+
+        // 2) Edge entry where cursor already left strip before strip saw hover: first hit works
+        gate.onCaptureExited(nowMs = 2000L, enteredByEdge = true)
+        assertTrue(gate.onEdgeHover(inEdge = true, nowMs = 2800L))
+
+        // 3) Edge entry where cursor stays parked inside strip during cooldown: requires exit first
+        gate.onCaptureExited(nowMs = 3000L, enteredByEdge = true)
+        assertFalse(gate.onEdgeHover(inEdge = true, nowMs = 3100L)) // observed parked in cooldown
+        assertFalse(gate.onEdgeHover(inEdge = true, nowMs = 3800L)) // still parked -> blocked
+        assertFalse(gate.onEdgeHover(inEdge = false, nowMs = 3850L)) // user pulled away
+        assertTrue(gate.onEdgeHover(inEdge = true, nowMs = 3900L))  // deliberate re-entry succeeds
+    }
+
+    @Test
+    fun clipboardSyncTrackerDeduplicatesBidirectionalEchoAndAllowsManualForce() {
+        val tracker = PadLinkProtocol.ClipboardSyncTracker()
+
+        // First outgoing succeeds, immediate duplicate auto-sync is suppressed
+        val first = tracker.prepareOutgoing("Hello PadLink", force = false)
+        assertNotNull(first)
+        assertNull(tracker.prepareOutgoing("Hello PadLink", force = false))
+
+        // Manual force always sends even when unchanged
+        assertNotNull(tracker.prepareOutgoing("Hello PadLink", force = true))
+
+        // Receiving remote text suppresses echoing the exact same text back
+        tracker.recordRemoteReceived("From Receiver")
+        assertNull(tracker.prepareOutgoing("From Receiver", force = false))
+
+        // New local copy transmits immediately
+        assertNotNull(tracker.prepareOutgoing("New Local Copy", force = false))
+
+        // Empty or oversized payload rejected
+        assertNull(tracker.prepareOutgoing("", force = true))
+        assertNull(tracker.prepareOutgoing("a".repeat(PadLinkProtocol.MAX_PAYLOAD_SIZE + 1), force = true))
+
+        // Reset clears dedup memory on reconnect
+        tracker.reset()
+        assertNotNull(tracker.prepareOutgoing("New Local Copy", force = false))
+    }
+
+    @Test
+    fun densityScaledSnapReportsPreventHighDpiOvershoot() {
+        val scale = PadLinkProtocol.computeCursorPixelPerCount(density = 2.0f, pointerSpeed = 0)
+        assertEquals(2.0f, scale, 0.001f)
+        val fastScale = PadLinkProtocol.computeCursorPixelPerCount(density = 2.0f, pointerSpeed = 4)
+        assertEquals(4.0f, fastScale, 0.001f)
+
+        val (_, jump) = PadLinkProtocol.computeSnapReports(
+            entryX = 40,
+            entryY = 1000,
+            screenWidth = 3000,
+            screenHeight = 2000,
+            pixelPerCount = scale
+        )
+        assertNotNull(jump)
+        assertEquals(20, PadLinkProtocol.decodeMouseDx(jump!!))
+        assertEquals(500, PadLinkProtocol.decodeMouseDy(jump))
+    }
+
+    @Test
+    fun uhidClipboardSignatureMatcherCoversAndroid9Through15AndAidlUsesOneway() {
+        val api34Get = UhidUserService.buildGetPrimaryClipArgs(
+            arrayOf(String::class.java, String::class.java, Int::class.javaPrimitiveType!!, Int::class.javaPrimitiveType!!),
+            pkg = "com.android.shell",
+            userId = 0,
+            deviceId = 0
+        )
+        assertNotNull(api34Get)
+        assertEquals(4, api34Get!!.size)
+        assertEquals("com.android.shell", api34Get[0])
+
+        val api31Get = UhidUserService.buildGetPrimaryClipArgs(
+            arrayOf(String::class.java, String::class.java, Int::class.javaPrimitiveType!!),
+            pkg = "com.android.shell",
+            userId = 0,
+            deviceId = 0
+        )
+        assertNotNull(api31Get)
+        assertEquals(3, api31Get!!.size)
+
+        val api34Set = UhidUserService.buildSetPrimaryClipArgs(
+            arrayOf(
+                ClipData::class.java,
+                String::class.java,
+                String::class.java,
+                Int::class.javaPrimitiveType!!,
+                Int::class.javaPrimitiveType!!
+            ),
+            clip = null,
+            pkg = "com.android.shell",
+            userId = 0,
+            deviceId = 0
+        )
+        assertNotNull(api34Set)
+        assertEquals(5, api34Set!!.size)
+
+        val aidlFile = listOf(
+            File("src/main/aidl/com/padlink/app/IUhidService.aidl"),
+            File("app/src/main/aidl/com/padlink/app/IUhidService.aidl")
+        ).firstOrNull { it.exists() }
+        assertNotNull("IUhidService.aidl must exist", aidlFile)
+        val aidl = aidlFile!!.readText()
+        assertTrue(aidl.contains("oneway void writeMouse(in byte[] report) = 2;"))
+        assertTrue(aidl.contains("oneway void writeKeyboard(in byte[] report) = 3;"))
+        assertTrue(aidl.contains("oneway void releaseAll() = 4;"))
+        assertTrue(aidl.contains("String readClipboard() = 7;"))
+        assertTrue(aidl.contains("boolean writeClipboard(String text) = 8;"))
     }
 }

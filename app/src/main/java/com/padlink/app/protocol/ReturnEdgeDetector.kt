@@ -66,3 +66,44 @@ class ReturnEdgeDetector(
         return false
     }
 }
+
+/**
+ * Host-side edge re-entry guard after exiting remote control.
+ * - Prevents immediate bounce-back when the cursor is still parked inside the edge strip
+ *   during the return cooldown window.
+ * - Never swallows the first crossing when the user exited from a non-edge entry (e.g. button)
+ *   or already moved the cursor off the edge before the strip observed a hover.
+ */
+class HostEdgeGate(private val returnCooldownMs: Long = 650L) {
+    private var cooldownUntilMs: Long = 0L
+    private var watchCooldownHover: Boolean = false
+    private var requireExitBeforeReenter: Boolean = false
+
+    fun onCaptureExited(nowMs: Long, enteredByEdge: Boolean) {
+        cooldownUntilMs = nowMs + returnCooldownMs
+        watchCooldownHover = enteredByEdge
+        requireExitBeforeReenter = false
+    }
+
+    fun onEdgeHover(inEdge: Boolean, nowMs: Long): Boolean {
+        if (!inEdge) {
+            watchCooldownHover = false
+            requireExitBeforeReenter = false
+            return false
+        }
+        if (nowMs < cooldownUntilMs) {
+            if (watchCooldownHover) {
+                requireExitBeforeReenter = true
+            }
+            return false
+        }
+        watchCooldownHover = false
+        return !requireExitBeforeReenter
+    }
+
+    fun reset() {
+        cooldownUntilMs = 0L
+        watchCooldownHover = false
+        requireExitBeforeReenter = false
+    }
+}

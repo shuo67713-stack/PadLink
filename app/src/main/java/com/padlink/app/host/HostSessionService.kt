@@ -20,6 +20,7 @@ import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
 import com.padlink.app.MainActivity
+import com.padlink.app.protocol.HostEdgeGate
 import com.padlink.app.protocol.PadLinkProtocol
 import com.padlink.app.ui.EdgeTriggerOverlay
 import java.io.BufferedInputStream
@@ -51,6 +52,11 @@ class HostSessionService : Service() {
         const val EXTRA_PORT = "extra_port"
         const val EXTRA_NAME = "extra_name"
         const val EXTRA_EDGE = "extra_edge"
+
+        const val PREF_NAME = "padlink_prefs"
+        const val KEY_SENSITIVITY = "pointer_sensitivity"
+        const val KEY_NATURAL_SCROLL = "natural_scroll"
+        val SENSITIVITY_STEPS = floatArrayOf(0.7f, 1.0f, 1.3f, 1.6f, 2.0f)
 
         private const val CHANNEL_ID = "padlink_host"
         private const val NOTIF_ID = 1002
@@ -100,6 +106,15 @@ class HostSessionService : Service() {
         var crossingEdge: Byte = PadLinkProtocol.EDGE_RIGHT
 
         @Volatile
+        var pointerSensitivity: Float = 1.0f
+
+        @Volatile
+        var naturalScroll: Boolean = false
+
+        @Volatile
+        var hasShownCaptureHint: Boolean = false
+
+        @Volatile
         var onStateChanged: (() -> Unit)? = null
 
         @Volatile
@@ -109,14 +124,14 @@ class HostSessionService : Service() {
             instance?.enqueueFrame(type, payload)
         }
 
-        fun sendLocalClipboard(context: Context): Boolean {
+        fun sendLocalClipboard(context: Context, force: Boolean = true): Boolean {
             val svc = instance ?: return false
             if (!isConnected) return false
             val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val text = cm.primaryClip?.getItemAt(0)?.coerceToText(context)?.toString().orEmpty()
-            if (text.isEmpty()) return false
-            val bytes = text.toByteArray(StandardCharsets.UTF_8)
-            if (bytes.size > PadLinkProtocol.MAX_PAYLOAD_SIZE) return false
+            val text = runCatching {
+                cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            }.getOrNull().orEmpty()
+            val bytes = svc.clipboardSync.prepareOutgoing(text, force = force) ?: return false
             svc.enqueueFrame(PadLinkProtocol.MSG_CLIPBOARD, bytes)
             return true
         }
@@ -131,8 +146,9 @@ class HostSessionService : Service() {
     private var netThread: Thread? = null
     private var edgeOverlay: EdgeTriggerOverlay? = null
 
-    private var returnCooldownUntilMs: Long = 0L
-    private var requireExitBeforeReenter: Boolean = false
+    private val edgeGate = HostEdgeGate(RETURN_COOLDOWN_MS)
+    private val clipboardSync = PadLinkProtocol.ClipboardSyncTracker()
+    private var lastEnteredByEdge: Boolean = false
     private var lastEdgeYRatio: Float = 0.5f
 
     private val edgeTriggerRunnable = Runnable {
@@ -144,8 +160,15 @@ class HostSessionService : Service() {
     override fun onCreate() {
         super.onCreate()
         instance = this
+        val prefs = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+        pointerSensitivity = prefs.getFloat(KEY_SENSITIVITY, 1.0f).coerceIn(0.25f, 4.0f)
+        naturalScroll = prefs.getBoolean(KEY_NATURAL_SCROLL, false)
         edgeOverlay = EdgeTriggerOverlay(this) { inEdge, yRatio ->
-            mainHandler.post { handleHostEdgeHover(inEdge, yRatio) }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                handleHostEdgeHover(inEdge, yRatio)
+            } else {
+                mainHandler.post { handleHostEdgeHover(inEdge, yRatio) }
+            }
         }
     }
 
@@ -202,22 +225,19 @@ class HostSessionService : Service() {
 
     private fun handleHostEdgeHover(inEdge: Boolean, yRatio: Float) {
         mainHandler.removeCallbacks(edgeTriggerRunnable)
-        if (!inEdge) {
-            requireExitBeforeReenter = false
-            return
+        if (inEdge) {
+            lastEdgeYRatio = yRatio
         }
-        lastEdgeYRatio = yRatio
         if (!isConnected || isCapturing) return
-        val now = SystemClock.uptimeMillis()
-        if (now < returnCooldownUntilMs) return
-        if (requireExitBeforeReenter) return
-
-        mainHandler.postDelayed(edgeTriggerRunnable, EDGE_DWELL_MS)
+        if (edgeGate.onEdgeHover(inEdge, SystemClock.uptimeMillis())) {
+            mainHandler.postDelayed(edgeTriggerRunnable, EDGE_DWELL_MS)
+        }
     }
 
     fun enterRemoteControl(yRatio: Float? = null) {
         if (!isConnected || isCapturing) return
         isCapturing = true
+        lastEnteredByEdge = (yRatio != null)
         mainHandler.removeCallbacks(edgeTriggerRunnable)
         edgeOverlay?.hide()
 
@@ -241,8 +261,7 @@ class HostSessionService : Service() {
 
     fun onCaptureExited() {
         isCapturing = false
-        returnCooldownUntilMs = SystemClock.uptimeMillis() + RETURN_COOLDOWN_MS
-        requireExitBeforeReenter = true
+        edgeGate.onCaptureExited(SystemClock.uptimeMillis(), enteredByEdge = lastEnteredByEdge)
         enqueueFrame(PadLinkProtocol.MSG_RELEASE_ALL, ByteArray(0))
         if (isConnected) {
             mainHandler.post { attachEdgeStripIfAllowed() }
@@ -381,6 +400,8 @@ class HostSessionService : Service() {
     }
 
     private fun runConnectedSession(connectedSocket: Socket) {
+        clipboardSync.reset()
+        hasShownCaptureHint = false
         try {
             val out = DataOutputStream(BufferedOutputStream(connectedSocket.getOutputStream(), 1024))
             val input = DataInputStream(BufferedInputStream(connectedSocket.getInputStream(), 1024))
@@ -399,9 +420,14 @@ class HostSessionService : Service() {
                             }
                             PadLinkProtocol.MSG_CLIPBOARD -> {
                                 val remoteText = String(frame.payload, StandardCharsets.UTF_8)
-                                mainHandler.post {
-                                    val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("PadLink", remoteText))
+                                if (remoteText.isNotEmpty()) {
+                                    clipboardSync.recordRemoteReceived(remoteText)
+                                    mainHandler.post {
+                                        runCatching {
+                                            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("PadLink", remoteText))
+                                        }
+                                    }
                                 }
                             }
                             PadLinkProtocol.MSG_RETURN_HOST -> {
@@ -463,6 +489,9 @@ class HostSessionService : Service() {
         sessionAlive.set(false)
         isConnected = false
         isCapturing = false
+        hasShownCaptureHint = false
+        edgeGate.reset()
+        clipboardSync.reset()
         mainHandler.removeCallbacks(edgeTriggerRunnable)
         edgeOverlay?.hide()
         sendQueue.offer(POISON_FRAME)

@@ -39,6 +39,16 @@ object InputDeviceFilter {
         return false
     }
 
+    /**
+     * True when pointer-capture delivers absolute surface coordinates (folio/trackpad)
+     * rather than relative mouse deltas.
+     */
+    fun isAbsoluteTouchpadEvent(source: Int): Boolean {
+        val hasTouchpad = (source and SOURCE_TOUCHPAD) == SOURCE_TOUCHPAD
+        val hasMouseRel = (source and SOURCE_MOUSE_REL) == SOURCE_MOUSE_REL
+        return hasTouchpad && !hasMouseRel
+    }
+
     fun isTouchscreenOrStylusExit(source: Int, toolType: Int): Boolean {
         if (toolType == MotionEvent.TOOL_TYPE_STYLUS || toolType == MotionEvent.TOOL_TYPE_ERASER) {
             return true
