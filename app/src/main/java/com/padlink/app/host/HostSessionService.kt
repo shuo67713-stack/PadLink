@@ -60,6 +60,12 @@ class HostSessionService : Service() {
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val RECONNECT_BACKOFF_MS = 1500L
 
+        internal const val CAPTURE_LAUNCH_FLAGS =
+            Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS or
+                Intent.FLAG_ACTIVITY_NO_USER_ACTION or
+                Intent.FLAG_ACTIVITY_NO_ANIMATION
+
         private val POISON_FRAME = PadLinkProtocol.Frame(0.toByte(), ByteArray(0))
 
         @Volatile
@@ -222,11 +228,7 @@ class HostSessionService : Service() {
         )
 
         val launch = Intent(this, HostControlActivity::class.java).apply {
-            addFlags(
-                Intent.FLAG_ACTIVITY_NEW_TASK or
-                    Intent.FLAG_ACTIVITY_SINGLE_TOP or
-                    Intent.FLAG_ACTIVITY_NO_ANIMATION
-            )
+            addFlags(CAPTURE_LAUNCH_FLAGS)
             putExtra(HostControlActivity.EXTRA_HOST_NAME, targetDisplayName)
             putExtra(HostControlActivity.EXTRA_CROSSING_EDGE, crossingEdge)
         }

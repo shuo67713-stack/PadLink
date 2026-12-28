@@ -375,7 +375,7 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     private fun finishSilently() {
-        finish()
+        finishAndRemoveTask()
         disableTransitions()
     }
 

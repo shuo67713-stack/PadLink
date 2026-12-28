@@ -1,8 +1,10 @@
 package com.padlink.app
 
+import android.content.Intent
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import com.padlink.app.host.HostSessionService
 import com.padlink.app.net.LanDiscovery
 import com.padlink.app.net.QrPairing
 import com.padlink.app.protocol.HidKeyMapper
@@ -22,6 +24,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.DataOutputStream
+import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 
@@ -305,5 +308,29 @@ class ProtocolAndHidTest {
     fun oppositeEdgeSwapsLeftAndRight() {
         assertEquals(PadLinkProtocol.EDGE_RIGHT, PadLinkProtocol.oppositeEdge(PadLinkProtocol.EDGE_LEFT))
         assertEquals(PadLinkProtocol.EDGE_LEFT, PadLinkProtocol.oppositeEdge(PadLinkProtocol.EDGE_RIGHT))
+    }
+
+    @Test
+    fun hostCaptureActivityIsTaskIsolatedFromMainActivity() {
+        val flags = HostSessionService.CAPTURE_LAUNCH_FLAGS
+        assertTrue((flags and Intent.FLAG_ACTIVITY_NEW_TASK) != 0)
+        assertTrue((flags and Intent.FLAG_ACTIVITY_EXCLUDE_FROM_RECENTS) != 0)
+        assertTrue((flags and Intent.FLAG_ACTIVITY_NO_USER_ACTION) != 0)
+        assertTrue((flags and Intent.FLAG_ACTIVITY_NO_ANIMATION) != 0)
+
+        val manifestFile = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml")
+        ).firstOrNull { it.exists() }
+        assertNotNull("AndroidManifest.xml should exist for task-isolation regression check", manifestFile)
+
+        val xml = manifestFile!!.readText()
+        val captureBlock = Regex("<activity[^>]*android:name=\"\\.host\\.HostControlActivity\"[^>]*/>")
+            .find(xml)?.value
+        assertNotNull("HostControlActivity declaration must exist in AndroidManifest.xml", captureBlock)
+        assertTrue(captureBlock!!.contains("android:launchMode=\"singleInstance\""))
+        assertTrue(captureBlock.contains("android:taskAffinity=\"\""))
+        assertTrue(captureBlock.contains("android:excludeFromRecents=\"true\""))
+        assertTrue(captureBlock.contains("android:autoRemoveFromRecents=\"true\""))
     }
 }

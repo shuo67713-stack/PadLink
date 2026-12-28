@@ -147,7 +147,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v2.1 双平板无缝键鼠"
+            text = "PadLink v2.1.1 双平板无缝键鼠"
             textSize = 24f
             setTextColor(Color.WHITE)
         })

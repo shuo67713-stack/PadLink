@@ -37,10 +37,12 @@
 
         <activity
             android:name=".host.HostControlActivity"
+            android:autoRemoveFromRecents="true"
             android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize"
             android:excludeFromRecents="true"
             android:exported="false"
-            android:launchMode="singleTop"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
             android:theme="@style/Theme.PadLink.Transparent" />
 
         <activity
