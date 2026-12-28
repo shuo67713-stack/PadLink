@@ -1,0 +1,212 @@
+package com.padlink.app.protocol
+
+import java.io.DataInputStream
+import java.io.DataOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.nio.charset.StandardCharsets
+
+/**
+ * Single source of truth for PadLink wire framing, HID descriptors, and Linux UHID packets.
+ */
+object PadLinkProtocol {
+    const val CONTROL_PORT = 27189
+    const val DISCOVERY_PORT = 27190
+    const val DISCOVERY_MAGIC = "PADLINK"
+    const val PROTOCOL_VERSION = 1
+
+    const val MSG_MOUSE: Byte = 0x01
+    const val MSG_KEYBOARD: Byte = 0x02
+    const val MSG_CLIPBOARD: Byte = 0x03
+    const val MSG_PING: Byte = 0x04
+    const val MSG_PONG: Byte = 0x05
+    const val MSG_RELEASE_ALL: Byte = 0x06
+
+    const val MOUSE_REPORT_SIZE = 5
+    const val KEYBOARD_REPORT_SIZE = 8
+    const val MAX_PAYLOAD_SIZE = 65535
+
+    // Linux include/uapi/linux/uhid.h
+    const val UHID_CREATE2 = 11
+    const val UHID_INPUT2 = 12
+    const val BUS_VIRTUAL: Short = 0x06
+
+    const val VENDOR_ID = 0x18D1
+    const val PRODUCT_ID_MOUSE = 0x504C
+    const val PRODUCT_ID_KEYBOARD = 0x504D
+
+    /**
+     * Standard 5-byte relative mouse + vertical/horizontal wheel descriptor (same as scrcpy).
+     * Report format: [buttons, dx, dy, vscroll, hscroll]
+     */
+    val MOUSE_REPORT_DESC: ByteArray = byteArrayOf(
+        0x05, 0x01,       // Usage Page (Generic Desktop)
+        0x09, 0x02,       // Usage (Mouse)
+        0xA1.toByte(), 0x01, // Collection (Application)
+        0x09, 0x01,       // Usage (Pointer)
+        0xA1.toByte(), 0x00, // Collection (Physical)
+        0x05, 0x09,       // Usage Page (Buttons)
+        0x19, 0x01,       // Usage Minimum (1)
+        0x29, 0x05,       // Usage Maximum (5)
+        0x15, 0x00,       // Logical Minimum (0)
+        0x25, 0x01,       // Logical Maximum (1)
+        0x95.toByte(), 0x05, // Report Count (5)
+        0x75, 0x01,       // Report Size (1)
+        0x81.toByte(), 0x02, // Input (Data, Variable, Absolute)
+        0x95.toByte(), 0x01, // Report Count (1)
+        0x75, 0x03,       // Report Size (3)
+        0x81.toByte(), 0x01, // Input (Constant) padding
+        0x05, 0x01,       // Usage Page (Generic Desktop)
+        0x09, 0x30,       // Usage (X)
+        0x09, 0x31,       // Usage (Y)
+        0x09, 0x38,       // Usage (Wheel)
+        0x15, 0x81.toByte(), // Logical Minimum (-127)
+        0x25, 0x7F,       // Logical Maximum (127)
+        0x75, 0x08,       // Report Size (8)
+        0x95.toByte(), 0x03, // Report Count (3)
+        0x81.toByte(), 0x06, // Input (Data, Variable, Relative)
+        0x05, 0x0C,       // Usage Page (Consumer)
+        0x0A, 0x38, 0x02, // Usage (AC Pan / horizontal scroll)
+        0x15, 0x81.toByte(), // Logical Minimum (-127)
+        0x25, 0x7F,       // Logical Maximum (127)
+        0x75, 0x08,       // Report Size (8)
+        0x95.toByte(), 0x01, // Report Count (1)
+        0x81.toByte(), 0x06, // Input (Data, Variable, Relative)
+        0xC0.toByte(),    // End Collection
+        0xC0.toByte()     // End Collection
+    )
+
+    /**
+     * Standard 8-byte boot-compatible 6-key rollover keyboard descriptor (same as scrcpy).
+     * Report format: [modifiers, 0x00, k0, k1, k2, k3, k4, k5]
+     */
+    val KEYBOARD_REPORT_DESC: ByteArray = byteArrayOf(
+        0x05, 0x01,       // Usage Page (Generic Desktop)
+        0x09, 0x06,       // Usage (Keyboard)
+        0xA1.toByte(), 0x01, // Collection (Application)
+        0x05, 0x07,       // Usage Page (Key Codes)
+        0x19, 0xE0.toByte(), // Usage Minimum (224)
+        0x29, 0xE7.toByte(), // Usage Maximum (231)
+        0x15, 0x00,       // Logical Minimum (0)
+        0x25, 0x01,       // Logical Maximum (1)
+        0x75, 0x01,       // Report Size (1)
+        0x95.toByte(), 0x08, // Report Count (8)
+        0x81.toByte(), 0x02, // Input (Data, Variable, Absolute)
+        0x75, 0x08,       // Report Size (8)
+        0x95.toByte(), 0x01, // Report Count (1)
+        0x81.toByte(), 0x01, // Input (Constant) reserved
+        0x05, 0x08,       // Usage Page (LEDs)
+        0x19, 0x01,       // Usage Minimum (1)
+        0x29, 0x05,       // Usage Maximum (5)
+        0x75, 0x01,       // Report Size (1)
+        0x95.toByte(), 0x05, // Report Count (5)
+        0x91.toByte(), 0x02, // Output (Data, Variable, Absolute)
+        0x75, 0x03,       // Report Size (3)
+        0x95.toByte(), 0x01, // Report Count (1)
+        0x91.toByte(), 0x01, // Output (Constant) padding
+        0x05, 0x07,       // Usage Page (Key Codes)
+        0x19, 0x00,       // Usage Minimum (0)
+        0x29, 0x65,       // Usage Maximum (101)
+        0x15, 0x00,       // Logical Minimum (0)
+        0x25, 0x65,       // Logical Maximum (101)
+        0x75, 0x08,       // Report Size (8)
+        0x95.toByte(), 0x06, // Report Count (6)
+        0x81.toByte(), 0x00, // Input (Data, Array)
+        0xC0.toByte()     // End Collection
+    )
+
+    val EMPTY_MOUSE_REPORT = ByteArray(MOUSE_REPORT_SIZE)
+    val EMPTY_KEYBOARD_REPORT = ByteArray(KEYBOARD_REPORT_SIZE)
+
+    data class Frame(val type: Byte, val payload: ByteArray)
+
+    fun writeFrame(out: DataOutputStream, type: Byte, payload: ByteArray) {
+        require(payload.size <= MAX_PAYLOAD_SIZE) { "Payload too large: ${payload.size}" }
+        out.writeByte(type.toInt())
+        out.writeShort(payload.size)
+        if (payload.isNotEmpty()) {
+            out.write(payload)
+        }
+        out.flush()
+    }
+
+    fun readFrame(input: DataInputStream): Frame {
+        val type = input.readByte()
+        val len = input.readUnsignedShort()
+        val payload = ByteArray(len)
+        if (len > 0) {
+            input.readFully(payload)
+        }
+        return Frame(type, payload)
+    }
+
+    fun encodeMouseReport(
+        buttons: Int,
+        dx: Int,
+        dy: Int,
+        vscroll: Int = 0,
+        hscroll: Int = 0
+    ): ByteArray {
+        return byteArrayOf(
+            (buttons and 0x1F).toByte(),
+            dx.coerceIn(-127, 127).toByte(),
+            dy.coerceIn(-127, 127).toByte(),
+            vscroll.coerceIn(-127, 127).toByte(),
+            hscroll.coerceIn(-127, 127).toByte()
+        )
+    }
+
+    fun encodeLong(value: Long): ByteArray {
+        return ByteBuffer.allocate(8).order(ByteOrder.BIG_ENDIAN).putLong(value).array()
+    }
+
+    fun decodeLong(bytes: ByteArray): Long {
+        require(bytes.size == 8) { "Expected 8 bytes for Long" }
+        return ByteBuffer.wrap(bytes).order(ByteOrder.BIG_ENDIAN).long
+    }
+
+    /**
+     * Exact packed layout of struct uhid_event { __u32 type; struct uhid_create2_req create2; }.
+     * Header before rd_data is exactly 280 bytes (4 + 128 + 64 + 64 + 2 + 2 + 4 + 4 + 4 + 4).
+     */
+    fun buildUhidCreate2Req(
+        name: String,
+        vendorId: Int,
+        productId: Int,
+        reportDesc: ByteArray,
+        byteOrder: ByteOrder = ByteOrder.nativeOrder()
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(280 + reportDesc.size).order(byteOrder)
+        buf.putInt(UHID_CREATE2)
+
+        val nameBytes = name.toByteArray(StandardCharsets.UTF_8)
+        val copyLen = minOf(nameBytes.size, 127)
+        buf.put(nameBytes, 0, copyLen)
+
+        // Offset 4 + 128 (name) + 64 (phys) + 64 (uniq) = 260
+        buf.position(260)
+        buf.putShort(reportDesc.size.toShort())
+        buf.putShort(BUS_VIRTUAL)
+        buf.putInt(vendorId)
+        buf.putInt(productId)
+        buf.putInt(0) // version
+        buf.putInt(0) // country
+        buf.put(reportDesc)
+        return buf.array()
+    }
+
+    /**
+     * Exact packed layout of struct uhid_event { __u32 type; struct uhid_input2_req input2; }.
+     * Header is 6 bytes (4-byte type + 2-byte size) followed by raw HID input report.
+     */
+    fun buildUhidInput2Req(
+        report: ByteArray,
+        byteOrder: ByteOrder = ByteOrder.nativeOrder()
+    ): ByteArray {
+        val buf = ByteBuffer.allocate(6 + report.size).order(byteOrder)
+        buf.putInt(UHID_INPUT2)
+        buf.putShort(report.size.toShort())
+        buf.put(report)
+        return buf.array()
+    }
+}

@@ -1,0 +1,3 @@
+-keep class com.padlink.app.receiver.UhidUserService { *; }
+-keep interface com.padlink.app.IUhidService { *; }
+-keep class com.padlink.app.IUhidService$** { *; }
