@@ -32,7 +32,8 @@ internal class DeskCapture(
     private val input: DisplayInput,
     initialLeft: Boolean,
     private val hideCursor: () -> Unit,
-    private val status: (String) -> Unit
+    private val status: (String) -> Unit,
+    private val onHotkey: (Int) -> Unit = {}
 ) : Closeable {
 
     private enum class CaptureTier {
@@ -76,6 +77,7 @@ internal class DeskCapture(
     private var fullscreenSupportedConfirmed = false
     private var overlayCaptureSupported = true
     internal var onActivityExitRequested: (() -> Unit)? = null
+    internal val isCapturing: Boolean get() = active
 
     private val enterRunnable = Runnable { capture(entryY, fromEdge = true) }
 
@@ -267,13 +269,25 @@ internal class DeskCapture(
     internal fun handleKeyEvent(event: KeyEvent): Boolean {
         if (!active) return false
         if (InputDeviceFilter.isLocalSystemPassthroughKey(event.keyCode)) return false
-        if (event.action == KeyEvent.ACTION_DOWN &&
-            event.isCtrlPressed &&
-            event.isAltPressed &&
-            (event.keyCode == KeyEvent.KEYCODE_Q || event.keyCode == KeyEvent.KEYCODE_SPACE)
-        ) {
-            exit()
-            return true
+        if (event.action == KeyEvent.ACTION_DOWN && event.isCtrlPressed && event.isAltPressed) {
+            when (event.keyCode) {
+                KeyEvent.KEYCODE_Q, KeyEvent.KEYCODE_SPACE -> {
+                    exit()
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_RIGHT -> {
+                    if (event.repeatCount == 0) onHotkey(EvdevHotkeyEngine.HOTKEY_FLING_RIGHT)
+                    return true
+                }
+                KeyEvent.KEYCODE_DPAD_LEFT -> {
+                    if (event.repeatCount == 0) onHotkey(EvdevHotkeyEngine.HOTKEY_FLING_LEFT)
+                    return true
+                }
+                KeyEvent.KEYCODE_M -> {
+                    if (event.repeatCount == 0) onHotkey(EvdevHotkeyEngine.HOTKEY_FLING_TOGGLE)
+                    return true
+                }
+            }
         }
         return input.key(event)
     }

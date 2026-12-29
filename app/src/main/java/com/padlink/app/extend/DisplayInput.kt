@@ -22,6 +22,7 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import androidx.annotation.Keep
 import com.padlink.app.BuildConfig
+import com.padlink.app.IDisplayHotkeyCallback
 import com.padlink.app.IDisplayInput
 import com.padlink.app.host.HostSessionService
 import com.padlink.app.protocol.InputDeviceFilter
@@ -29,6 +30,7 @@ import com.padlink.app.protocol.PadLinkProtocol
 import com.padlink.app.protocol.PointerMotionProcessor
 import rikka.shizuku.Shizuku
 import java.io.Closeable
+import java.util.concurrent.TimeUnit
 import kotlin.system.exitProcess
 
 /** Main-thread capture client. Only moveTask is called on a background thread. */
@@ -58,6 +60,12 @@ class DisplayInput(
     val ready: Boolean get() = !closed && remote != null && display.isValid
     var onReturn: (() -> Unit)? = null
     var onCursor: ((Float, Float) -> Unit)? = null
+    var onHotkey: ((Int) -> Unit)? = null
+    private val hotkeyStub = object : IDisplayHotkeyCallback.Stub() {
+        override fun onHotkey(action: Int) {
+            main.post { if (!closed) onHotkey?.invoke(action) }
+        }
+    }
     private val size = Point()
 
     private fun authorized() = runCatching {
@@ -86,6 +94,7 @@ class DisplayInput(
                 val ok = runCatching { !closed && authorized() && display.isValid && service.attach(id, name) }
                     .getOrDefault(false)
                 if (!ok) return@post fail("无法验证扩展屏或系统不支持指定屏幕输入")
+                runCatching { service.setHotkeyCallback(hotkeyStub) }
                 main.post {
                     if (!closed) {
                         main.removeCallbacks(timeout)
@@ -303,6 +312,12 @@ class DisplayInput(
     fun moveTask(packageName: String, restore: Boolean): Boolean = ready && authorized() &&
         runCatching { remote?.moveTask(packageName, restore) == true }.getOrDefault(false)
 
+    fun moveTopTask(restore: Boolean): String? = if (ready && authorized()) {
+        runCatching { remote?.moveTopTask(restore)?.takeIf { it.isNotBlank() } }.getOrNull()
+    } else {
+        null
+    }
+
     fun release() {
         controller.reset()
         lastMove = null
@@ -314,12 +329,19 @@ class DisplayInput(
     override fun close() {
         if (closed) return
         closed = true
+        onHotkey = null
         main.removeCallbacks(timeout)
+        val service = remote
         release()
         remote = null
         if (bound) {
             runCatching { Shizuku.removeBinderDeadListener(dead) }
-            worker.post { runCatching { Shizuku.unbindUserService(args, connection, true) } }
+            worker.post {
+                if (service != null) {
+                    runCatching { service.setHotkeyCallback(null) }
+                }
+                runCatching { Shizuku.unbindUserService(args, connection, true) }
+            }
         }
         thread.quitSafely()
     }
@@ -361,12 +383,18 @@ class DisplayInputService : IDisplayInput.Stub() {
     private var cachedWidth = 0
     private var cachedHeight = 0
     private var lastVerifiedAtMs = -1000L
-    private var active = false
+    @Volatile private var active = false
     private var buttons = 0
     private var downTime = 0L
     private var px = 0f
     private var py = 0f
     private val keys = mutableMapOf<Int, Long>()
+    @Volatile private var hotkeyCallback: IDisplayHotkeyCallback? = null
+    private var hotkeyMonitor: EvdevHotkeyMonitor? = null
+    private val clientDeathRecipient = IBinder.DeathRecipient {
+        stopHotkeyMonitorLocked()
+        release()
+    }
 
     private fun Any.field(key: String) = javaClass.getField(key).get(this)
     private fun checkedDisplay(): Any {
@@ -485,44 +513,241 @@ class DisplayInputService : IDisplayInput.Stub() {
         active = false
     }
 
-    /** Only move an existing, unambiguous, single-task root. Never launch an app as fallback. */
+    private fun stopHotkeyMonitorLocked() {
+        runCatching { hotkeyMonitor?.close() }
+        hotkeyMonitor = null
+        val prev = hotkeyCallback
+        hotkeyCallback = null
+        if (prev != null) {
+            runCatching { prev.asBinder().unlinkToDeath(clientDeathRecipient, 0) }
+        }
+    }
+
+    @Synchronized override fun setHotkeyCallback(callback: IDisplayHotkeyCallback?): Boolean = runCatching {
+        check(uid == Binder.getCallingUid() && id > Display.DEFAULT_DISPLAY)
+        stopHotkeyMonitorLocked()
+        if (callback == null) return@runCatching true
+        hotkeyCallback = callback
+        runCatching { callback.asBinder().linkToDeath(clientDeathRecipient, 0) }
+        val monitor = EvdevHotkeyMonitor(
+            isCaptureActive = { active },
+            onHotkey = { action -> runCatching { hotkeyCallback?.onHotkey(action) } }
+        )
+        hotkeyMonitor = monitor
+        monitor.start()
+        true
+    }.getOrDefault(false)
+
+    private fun extractPackageFromComponent(component: Any?): String? {
+        if (component == null) return null
+        return runCatching {
+            component.javaClass.getMethod("getPackageName").invoke(component) as? String
+        }.getOrNull()
+    }
+
+    private fun readFieldOrNull(target: Any, fieldName: String): Any? = runCatching {
+        target.javaClass.getField(fieldName).get(target)
+    }.getOrNull()
+
+    private fun snapshotRootTasks(atm: Any, api: Class<*>): List<RootTaskSnapshot> {
+        val modern = Build.VERSION.SDK_INT >= 31
+        val listMethodName = if (modern) "getAllRootTaskInfos" else "getAllStackInfos"
+        val rawRoots = runCatching { api.getMethod(listMethodName).invoke(atm) as? List<*> }
+            .getOrNull()
+            ?: runCatching {
+                val fallback = if (modern) "getAllStackInfos" else "getAllRootTaskInfos"
+                api.getMethod(fallback).invoke(atm) as? List<*>
+            }.getOrNull()
+            ?: return emptyList()
+
+        val result = ArrayList<RootTaskSnapshot>(rawRoots.size)
+        for ((index, raw) in rawRoots.withIndex()) {
+            val root = raw ?: continue
+            val rootId = (readFieldOrNull(root, "taskId") as? Int)
+                ?: (readFieldOrNull(root, "stackId") as? Int)
+                ?: continue
+            val displayId = (readFieldOrNull(root, "displayId") as? Int) ?: Display.INVALID_DISPLAY
+            val visible = (readFieldOrNull(root, "visible") as? Boolean) ?: true
+            val isFocused = (readFieldOrNull(root, "isFocused") as? Boolean) ?: false
+            val config = readFieldOrNull(root, "configuration")
+            val winConfig = config?.let { readFieldOrNull(it, "windowConfiguration") }
+            val windowingMode = winConfig?.let {
+                runCatching { it.javaClass.getMethod("getWindowingMode").invoke(it) as? Int }.getOrNull()
+            } ?: DeskTaskSelector.WINDOWING_MODE_FULLSCREEN
+            val activityType = winConfig?.let {
+                runCatching { it.javaClass.getMethod("getActivityType").invoke(it) as? Int }.getOrNull()
+            } ?: (readFieldOrNull(root, "topActivityType") as? Int) ?: DeskTaskSelector.ACTIVITY_TYPE_STANDARD
+            val topPkg = extractPackageFromComponent(readFieldOrNull(root, "topActivity"))
+            val basePkg = extractPackageFromComponent(readFieldOrNull(root, "baseActivity"))
+            val childIds = (readFieldOrNull(root, "childTaskIds") as? IntArray)
+                ?: (readFieldOrNull(root, "taskIds") as? IntArray)
+                ?: IntArray(0)
+            val childNames = (readFieldOrNull(root, "childTaskNames") as? Array<*>)
+                ?: (readFieldOrNull(root, "taskNames") as? Array<*>)
+            val childPkgs = childNames?.mapNotNull { entry ->
+                val name = entry as? String ?: return@mapNotNull null
+                name.substringBefore('/').takeIf { it.isNotBlank() }
+            }.orEmpty()
+            result.add(
+                RootTaskSnapshot(
+                    rootTaskId = rootId,
+                    displayId = displayId,
+                    visible = visible,
+                    isFocused = isFocused,
+                    windowingMode = windowingMode,
+                    activityType = activityType,
+                    topPackage = topPkg,
+                    basePackage = basePkg,
+                    childTaskIds = childIds,
+                    childPackages = childPkgs,
+                    zOrder = index
+                )
+            )
+        }
+        return result
+    }
+
+    private fun rootIsOnDisplay(roots: List<RootTaskSnapshot>, chosen: RootTaskSnapshot, target: Int): Boolean {
+        return roots.any { r ->
+            r.displayId == target && (
+                r.rootTaskId == chosen.rootTaskId ||
+                    chosen.childTaskIds.any { cid -> cid == r.rootTaskId || cid in r.childTaskIds }
+                )
+        }
+    }
+
+    private fun executeRootMove(
+        atm: Any,
+        api: Class<*>,
+        chosen: RootTaskSnapshot,
+        target: Int,
+        normalizeFreeform: Boolean
+    ): Boolean {
+        checkedDisplay()
+        val modern = Build.VERSION.SDK_INT >= 31
+        val moveName = if (modern) "moveRootTaskToDisplay" else "moveStackToDisplay"
+        val invoked = runCatching {
+            val moveMethod = runCatching {
+                api.getMethod(moveName, Integer.TYPE, Integer.TYPE)
+            }.getOrElse {
+                val altName = if (modern) "moveStackToDisplay" else "moveRootTaskToDisplay"
+                api.getMethod(altName, Integer.TYPE, Integer.TYPE)
+            }
+            moveMethod.invoke(atm, chosen.rootTaskId, target)
+            true
+        }.getOrDefault(false)
+
+        if (!invoked) {
+            runCatching {
+                val proc = Runtime.getRuntime().exec(
+                    arrayOf(
+                        "/system/bin/cmd",
+                        "activity",
+                        "display",
+                        "move-stack",
+                        chosen.rootTaskId.toString(),
+                        target.toString()
+                    )
+                )
+                proc.waitFor(1500L, TimeUnit.MILLISECONDS)
+                proc.destroy()
+            }
+        }
+
+        var postRoots = snapshotRootTasks(atm, api)
+        var verified = rootIsOnDisplay(postRoots, chosen, target)
+        if (!verified) {
+            runCatching { Thread.sleep(35L) }
+            postRoots = snapshotRootTasks(atm, api)
+            verified = rootIsOnDisplay(postRoots, chosen, target)
+        }
+        if (!verified) return false
+
+        val movedRoot = postRoots.firstOrNull { r ->
+            r.displayId == target && (
+                r.rootTaskId == chosen.rootTaskId ||
+                    chosen.childTaskIds.any { cid -> cid == r.rootTaskId || cid in r.childTaskIds }
+                )
+        }
+        val movedId = movedRoot?.rootTaskId ?: chosen.rootTaskId
+
+        // Best-effort ColorOS freeform normalization on secondary display.
+        if (normalizeFreeform && chosen.windowingMode == DeskTaskSelector.WINDOWING_MODE_FREEFORM &&
+            movedRoot?.windowingMode == DeskTaskSelector.WINDOWING_MODE_FREEFORM
+        ) {
+            val switchedMode = runCatching {
+                val setMode = api.getMethod(
+                    "setTaskWindowingMode",
+                    Integer.TYPE,
+                    Integer.TYPE,
+                    java.lang.Boolean.TYPE
+                )
+                setMode.invoke(atm, movedId, DeskTaskSelector.WINDOWING_MODE_FULLSCREEN, true)
+                true
+            }.getOrDefault(false)
+            if (!switchedMode && cachedWidth >= 2 && cachedHeight >= 2) {
+                runCatching {
+                    val proc = Runtime.getRuntime().exec(
+                        arrayOf(
+                            "/system/bin/cmd",
+                            "activity",
+                            "task",
+                            "resize",
+                            movedId.toString(),
+                            "0",
+                            "0",
+                            cachedWidth.toString(),
+                            cachedHeight.toString()
+                        )
+                    )
+                    proc.waitFor(1000L, TimeUnit.MILLISECONDS)
+                    proc.destroy()
+                }
+            }
+        }
+
+        // Best-effort focus transfer to the moved task.
+        val focused = runCatching {
+            api.getMethod("setFocusedRootTask", Integer.TYPE).invoke(atm, movedId)
+            true
+        }.getOrDefault(false)
+        if (!focused) {
+            val focusTaskId = movedRoot?.childTaskIds?.lastOrNull() ?: movedId
+            runCatching {
+                api.getMethod("setFocusedTask", Integer.TYPE).invoke(atm, focusTaskId)
+            }
+        }
+        return true
+    }
+
+    @Synchronized override fun moveTopTask(restore: Boolean): String? = runCatching {
+        checkedDisplay()
+        val api = Class.forName("android.app.IActivityTaskManager")
+        val atm = systemService("activity_task", api.name)
+        val source = if (restore) id else Display.DEFAULT_DISPLAY
+        val target = if (restore) Display.DEFAULT_DISPLAY else id
+        val roots = snapshotRootTasks(atm, api)
+        val (chosen, pkg) = DeskTaskSelector.selectTopMovable(roots, source, BuildConfig.APPLICATION_ID)
+            ?: return@runCatching null
+        if (executeRootMove(atm, api, chosen, target, normalizeFreeform = !restore)) pkg else null
+    }.getOrNull()
+
+    /** Move an unambiguous single-app root (supports freeform & multi-activity tasks). Never launch as fallback. */
     @Synchronized override fun moveTask(packageName: String?, restore: Boolean): Boolean = runCatching {
         checkedDisplay()
         check(!packageName.isNullOrBlank() && packageName != BuildConfig.APPLICATION_ID)
         val api = Class.forName("android.app.IActivityTaskManager")
         val atm = systemService("activity_task", api.name)
-        val user = Binder.getCallingUserHandle()
-        val userId = user.javaClass.getMethod("getIdentifier").invoke(user)
-        val getTasks = api.methods.first { it.name == "getTasks" && it.parameterCount in 1..4 }
-        fun tasks(): List<RunningTaskInfo> {
-            val result = when (getTasks.parameterCount) {
-                1 -> getTasks.invoke(atm, 100)
-                2 -> getTasks.invoke(atm, 100, false)
-                3 -> getTasks.invoke(atm, 100, false, false)
-                else -> getTasks.invoke(atm, 100, false, false, Display.INVALID_DISPLAY)
-            }
-            return (result as List<*>).filterIsInstance<RunningTaskInfo>().filter {
-                it.baseActivity?.packageName == packageName && it.topActivity?.packageName == packageName &&
-                    it.field("userId") == userId
-            }
-        }
         val source = if (restore) id else Display.DEFAULT_DISPLAY
         val target = if (restore) Display.DEFAULT_DISPLAY else id
-        val task = tasks().singleOrNull { it.field("displayId") == source } ?: return false
-        val modern = Build.VERSION.SDK_INT >= 31
-        val list = if (modern) "getAllRootTaskInfos" else "getAllStackInfos"
-        val roots = api.getMethod(list).invoke(atm) as List<*>
-        val root = roots.filterNotNull().single { root ->
-            val children = root.field(if (modern) "childTaskIds" else "taskIds") as IntArray
-            children.singleOrNull() == task.taskId && root.field("displayId") == task.field("displayId")
-        }
-        val rootId = root.field(if (modern) "taskId" else "stackId") as Int
-        val move = if (modern) "moveRootTaskToDisplay" else "moveStackToDisplay"
-        val method = api.getMethod(move, Integer.TYPE, Integer.TYPE)
-        checkedDisplay()
-        method.invoke(atm, rootId, target)
-        tasks().any { it.taskId == task.taskId && it.field("displayId") == target }
+        val roots = snapshotRootTasks(atm, api)
+        val chosen = DeskTaskSelector.selectByPackage(roots, source, packageName) ?: return false
+        executeRootMove(atm, api, chosen, target, normalizeFreeform = !restore)
     }.getOrDefault(false)
 
-    override fun destroy(): Unit = exitProcess(0)
+    @Synchronized override fun destroy() {
+        stopHotkeyMonitorLocked()
+        release()
+        exitProcess(0)
+    }
 }

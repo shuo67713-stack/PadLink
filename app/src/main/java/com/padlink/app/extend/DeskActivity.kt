@@ -126,12 +126,14 @@ class DeskActivity : Activity() {
             }.onFailure { info.text = "请在主控启动 Shizuku，再扫码扩展" }
         }
         actions = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; root.addView(this) }
+        button(actions, "一键甩入主屏应用/小窗") { DeskService.current?.flingTopTask(true) }
+        button(actions, "一键甩回副屏应用") { DeskService.current?.flingTopTask(false) }
         button(actions, "在第二屏打开应用") { apps(false) }
         button(actions, "移动已有任务到第二屏") { apps(true) }
         button(actions, "从第二屏移回主屏") { apps(true, true) }
         button(actions, "键鼠进入第二屏") { DeskService.current?.enter() }
         button(actions, "停止扩展") { stopService(Intent(this, DeskService::class.java)) }
-        label("从设置的屏幕边缘直接划入，反向推边 / 点主控屏 / 按 Ctrl+Alt+Q（或 Space）切回。部分应用不支持副屏、会重启或黑屏。停止前请保存工作。")
+        label("从设置的屏幕边缘直接划入，反向推边 / 点主控屏 / 按 Ctrl+Alt+Q（或 Space）切回；按 Ctrl+Alt+→/←（按扩展方向）或 Ctrl+Alt+M 一键把主屏应用/小窗甩到第二屏或甩回主屏（免无障碍）。部分应用不支持副屏、会重启或黑屏。停止前请保存工作。")
         setContentView(ScrollView(this).apply { addView(root) })
         Shizuku.addRequestPermissionResultListener(permission)
     }
@@ -301,8 +303,19 @@ class DeskHome : Activity() {
             setTextColor(Color.WHITE)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
+        val flingBtn = Button(this).apply {
+            text = "一键甩入主屏顶层"
+            setOnClickListener {
+                DeskService.current?.flingTopTask(true) { ok, msg ->
+                    statusLine.text = if (ok) "已甩入 $msg" else msg
+                }
+            }
+        }
         val moveBtn = Button(this).apply {
-            text = "移入主屏应用"
+            text = "选应用移入"
+            layoutParams = LinearLayout.LayoutParams(LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT).apply {
+                marginStart = dp(10)
+            }
             setOnClickListener { pickTaskToMoveIn() }
         }
         val refreshBtn = Button(this).apply {
@@ -313,6 +326,7 @@ class DeskHome : Activity() {
             setOnClickListener { loadLauncherApps() }
         }
         header.addView(title)
+        header.addView(flingBtn)
         header.addView(moveBtn)
         header.addView(refreshBtn)
         root.addView(header)

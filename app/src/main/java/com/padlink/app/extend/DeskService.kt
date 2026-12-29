@@ -28,6 +28,7 @@ class DeskService : Service() {
         private const val KEY_CROSSING_EDGE = "crossing_edge"
         private const val TOS_VIDEO = 0x88  // DSCP AF41 (WMM AC_VI)
         private const val TOS_CURSOR = 0xB8 // DSCP EF (WMM AC_VO)
+        private const val ACTION_FLING_TO_SECONDARY = "fling_to_secondary"
     }
     private val main = Handler(Looper.getMainLooper())
     private val encoder by lazy { DisplayEncoder(this) }
@@ -37,6 +38,8 @@ class DeskService : Service() {
     }
     private val cursorPending = AtomicReference<Pair<Float, Float>?>()
     private val scheduled = AtomicBoolean()
+    private val flingInProgress = AtomicBoolean(false)
+    private var lastFlingAtMs = 0L
     @Volatile private var videoSocket: SSLSocket? = null
     @Volatile private var cursorSocket: SSLSocket? = null
     @Volatile private var done = false
@@ -74,13 +77,19 @@ class DeskService : Service() {
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") { stopSelf(); return START_NOT_STICKY }
+        if (intent?.action == ACTION_FLING_TO_SECONDARY) {
+            current?.flingTopTask(toSecondary = true, autoEnterDelayMs = 140L)
+            return START_NOT_STICKY
+        }
         if (current != null) return START_NOT_STICKY
         val manager = getSystemService(NotificationManager::class.java)
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "无线扩展屏", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, DeskActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+        val fling = PendingIntent.getService(this, 2, Intent(this, DeskService::class.java).setAction(ACTION_FLING_TO_SECONDARY), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, DeskService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
         startForeground(1003, Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_menu_view)
             .setContentTitle("PadLink · 正在扩展桌面").setContentText("仅传输第二屏内容 · 点击管理").setContentIntent(open)
+            .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "甩当前应用到副屏", fling).build())
             .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "停止扩展", stop).build()).setOngoing(true).build())
         val invite = DeskInvite.parse(intent?.getStringExtra("invite").orEmpty())
         if (invite == null || HostSessionService.isRunning || ReceiverService.isRunning) { stopSelf(); return START_NOT_STICKY }
@@ -137,12 +146,14 @@ class DeskService : Service() {
                     val controls = DisplayInput(this, screen, encoder.dpi, ::status)
                     input = controls
                     controls.onCursor = { x, y -> sendCursor(cursorOut, x, y) }
+                    controls.onHotkey = { handleHotkey(it) }
                     capture = DeskCapture(
                         ctx = this,
                         input = controls,
                         initialLeft = initialEdge == PadLinkProtocol.EDGE_LEFT,
                         hideCursor = { sendCursor(cursorOut, -1f, -1f) },
-                        status = ::status
+                        status = ::status,
+                        onHotkey = { handleHotkey(it) }
                     )
                     status("已连接 · 鼠标划向屏幕边缘无缝进入第二屏")
                     controls.connect()
@@ -189,6 +200,70 @@ class DeskService : Service() {
             } catch (_: IOException) { terminate("扩展屏已断开") }
         }
     }
+    private fun handleHotkey(action: Int) {
+        if (done || current !== this) return
+        val now = SystemClock.uptimeMillis()
+        if (now - lastFlingAtMs < EvdevHotkeyEngine.DEFAULT_COOLDOWN_MS) return
+        lastFlingAtMs = now
+        val toSecondary = EvdevHotkeyEngine.resolveFlingDirection(
+            action = action,
+            crossingEdgeIsLeft = HostSessionService.crossingEdge == PadLinkProtocol.EDGE_LEFT,
+            currentlyOnSecondary = capture?.isCapturing == true
+        )
+        flingTopTask(toSecondary)
+    }
+
+    internal fun flingTopTask(
+        toSecondary: Boolean,
+        autoEnterDelayMs: Long = 80L,
+        onResult: ((Boolean, String) -> Unit)? = null
+    ) {
+        if (done || current !== this) return
+        val ctl = input ?: run {
+            val msg = "扩展输入未就绪，请检查 Shizuku"
+            status(msg)
+            onResult?.invoke(false, msg)
+            return
+        }
+        if (!flingInProgress.compareAndSet(false, true)) return
+        thread(name = "DeskFling") {
+            val pkg = try {
+                ctl.moveTopTask(restore = !toSecondary)
+            } finally {
+                flingInProgress.set(false)
+            }
+            main.post {
+                if (done || current !== this) return@post
+                if (pkg != null) {
+                    val label = runCatching {
+                        val ai = packageManager.getApplicationInfo(pkg, 0)
+                        packageManager.getApplicationLabel(ai).toString()
+                    }.getOrDefault(pkg)
+                    if (toSecondary) {
+                        status("已甩入第二屏：$label")
+                        if (capture?.isCapturing != true) {
+                            main.postDelayed({
+                                if (!done && current === this && capture?.isCapturing != true) {
+                                    capture?.capture(0.5f, fromEdge = false)
+                                }
+                            }, autoEnterDelayMs)
+                        }
+                    } else {
+                        status("已甩回主屏：$label")
+                        if (capture?.isCapturing == true) {
+                            capture?.exit()
+                        }
+                    }
+                    onResult?.invoke(true, label)
+                } else {
+                    val msg = if (toSecondary) "主屏当前无可甩出的应用或小窗" else "第二屏当前无可甩回的应用"
+                    status(msg)
+                    onResult?.invoke(false, msg)
+                }
+            }
+        }
+    }
+
     internal fun enter() { capture?.capture() }
     private fun terminate(reason: String) {
         main.post { if (!done && current === this) { message = reason; done = true; stopSelf() } }

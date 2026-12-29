@@ -6,8 +6,15 @@ import com.padlink.app.extend.DeskInvite
 import com.padlink.app.extend.DeskPointerController
 import com.padlink.app.extend.DeskProfile
 import com.padlink.app.extend.DeskQuality
+import com.padlink.app.extend.DeskTaskSelector
 import com.padlink.app.extend.DeskTuning
 import com.padlink.app.extend.DeskWire
+import com.padlink.app.extend.EvdevEventDecoder
+import com.padlink.app.extend.EvdevHotkeyEngine
+import com.padlink.app.extend.EvdevHotkeyState
+import com.padlink.app.extend.RootTaskSnapshot
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import com.padlink.app.protocol.PointerMotionProcessor
 import java.io.*
 import org.junit.Assert.*
@@ -348,6 +355,257 @@ class DeskWireTest {
                 "$rel must reschedule capture retry runnable periodically while awaiting capture",
                 src.contains("postDelayed(this, CAPTURE_RETRY_MS)")
             )
+        }
+    }
+
+    @Test fun deskTaskSelectorPrioritizesFreeformAndHandlesUnfocusedVirtualDisplay() {
+        val selfPkg = "com.padlink.app"
+        val home = RootTaskSnapshot(
+            rootTaskId = 1,
+            displayId = 0,
+            visible = true,
+            isFocused = false,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_FULLSCREEN,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_HOME,
+            topPackage = "com.custom.launcher",
+            basePackage = "com.custom.launcher",
+            childTaskIds = intArrayOf(1),
+            childPackages = listOf("com.custom.launcher"),
+            zOrder = 0
+        )
+        val selfRoot = RootTaskSnapshot(
+            rootTaskId = 2,
+            displayId = 0,
+            visible = true,
+            isFocused = true,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_FULLSCREEN,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_STANDARD,
+            topPackage = selfPkg,
+            basePackage = selfPkg,
+            childTaskIds = intArrayOf(2),
+            childPackages = listOf(selfPkg),
+            zOrder = 1
+        )
+        val pip = RootTaskSnapshot(
+            rootTaskId = 3,
+            displayId = 0,
+            visible = true,
+            isFocused = false,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_PINNED,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_STANDARD,
+            topPackage = "com.video.pip",
+            basePackage = "com.video.pip",
+            childTaskIds = intArrayOf(3),
+            childPackages = listOf("com.video.pip"),
+            zOrder = 2
+        )
+        val splitRoot = RootTaskSnapshot(
+            rootTaskId = 4,
+            displayId = 0,
+            visible = true,
+            isFocused = true,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_MULTI_WINDOW,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_STANDARD,
+            topPackage = "com.split.a",
+            basePackage = "com.split.b",
+            childTaskIds = intArrayOf(40, 41),
+            childPackages = listOf("com.split.a", "com.split.b"),
+            zOrder = 3
+        )
+        val bgFullscreen = RootTaskSnapshot(
+            rootTaskId = 5,
+            displayId = 0,
+            visible = true,
+            isFocused = true,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_FULLSCREEN,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_STANDARD,
+            topPackage = "com.browser.app",
+            basePackage = "com.browser.app",
+            childTaskIds = intArrayOf(50),
+            childPackages = listOf("com.browser.app"),
+            zOrder = 4
+        )
+        val colorOsFreeform = RootTaskSnapshot(
+            rootTaskId = 6,
+            displayId = 0,
+            visible = true,
+            isFocused = false,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_FREEFORM,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_STANDARD,
+            topPackage = "com.notes.app",
+            basePackage = "com.notes.app",
+            childTaskIds = intArrayOf(60),
+            childPackages = listOf("com.notes.app"),
+            zOrder = 5
+        )
+        // Secondary display unfocused visible task (regression for dsh-Go #3264).
+        val secondaryUnfocused = RootTaskSnapshot(
+            rootTaskId = 7,
+            displayId = 9,
+            visible = true,
+            isFocused = false,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_FULLSCREEN,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_STANDARD,
+            topPackage = "com.sub.activity",
+            basePackage = "com.chat.app",
+            childTaskIds = IntArray(0),
+            childPackages = listOf("com.chat.app"),
+            zOrder = 6
+        )
+        // Same-package multi-activity task root must still be movable by selectByPackage.
+        val multiChildSamePkg = RootTaskSnapshot(
+            rootTaskId = 8,
+            displayId = 0,
+            visible = true,
+            isFocused = false,
+            windowingMode = DeskTaskSelector.WINDOWING_MODE_FREEFORM,
+            activityType = DeskTaskSelector.ACTIVITY_TYPE_STANDARD,
+            topPackage = "com.docs.app",
+            basePackage = "com.docs.app",
+            childTaskIds = intArrayOf(80, 81),
+            childPackages = listOf("com.docs.app", "com.docs.app"),
+            zOrder = 7
+        )
+
+        val roots = listOf(home, selfRoot, pip, splitRoot, bgFullscreen, colorOsFreeform, secondaryUnfocused, multiChildSamePkg)
+        val mainPicked = DeskTaskSelector.selectTopMovable(roots, sourceDisplayId = 0, selfPackage = selfPkg)
+        assertNotNull(mainPicked)
+        assertEquals(6, mainPicked!!.first.rootTaskId)
+        assertEquals("com.notes.app", mainPicked.second)
+
+        val secondaryPicked = DeskTaskSelector.selectTopMovable(roots, sourceDisplayId = 9, selfPackage = selfPkg)
+        assertNotNull(secondaryPicked)
+        assertEquals(7, secondaryPicked!!.first.rootTaskId)
+        assertEquals("com.sub.activity", secondaryPicked.second)
+
+        assertEquals(8, DeskTaskSelector.selectByPackage(roots, 0, "com.docs.app")?.rootTaskId)
+        assertNull(DeskTaskSelector.selectByPackage(roots, 0, "com.split.a"))
+        assertNull(DeskTaskSelector.selectTopMovable(listOf(home, selfRoot, pip, splitRoot), 0, selfPkg))
+        assertEquals(7, DeskTaskSelector.selectByPackage(roots, 9, "com.chat.app")?.rootTaskId)
+    }
+
+    @Test fun evdevDecoderHandles64Bit32BitPartialAndBatchedReads() {
+        fun encode(is64: Boolean, order: ByteOrder, type: Int, code: Int, value: Int): ByteArray {
+            val size = if (is64) 24 else 16
+            val typeOff = if (is64) 16 else 8
+            val buf = ByteBuffer.allocate(size).order(order)
+            buf.putShort(typeOff, type.toShort())
+            buf.putShort(typeOff + 2, code.toShort())
+            buf.putInt(typeOff + 4, value)
+            return buf.array()
+        }
+
+        // 64-bit batched + split read
+        val e1 = encode(true, ByteOrder.LITTLE_ENDIAN, EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_LEFTCTRL, 1)
+        val e2 = encode(true, ByteOrder.LITTLE_ENDIAN, EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_RIGHT, 1)
+        val combined = e1 + e2
+        val dec64 = EvdevEventDecoder(is64Bit = true, byteOrder = ByteOrder.LITTLE_ENDIAN)
+        val out64 = ArrayList<Triple<Int, Int, Int>>()
+        dec64.accept(combined.copyOfRange(0, 10), 10) { t, c, v -> out64.add(Triple(t, c, v)) }
+        assertTrue(out64.isEmpty())
+        dec64.accept(combined.copyOfRange(10, 30), 20) { t, c, v -> out64.add(Triple(t, c, v)) }
+        assertEquals(1, out64.size)
+        assertEquals(Triple(EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_LEFTCTRL, 1), out64[0])
+        dec64.accept(combined.copyOfRange(30, combined.size), combined.size - 30) { t, c, v -> out64.add(Triple(t, c, v)) }
+        assertEquals(2, out64.size)
+        assertEquals(Triple(EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_RIGHT, 1), out64[1])
+
+        // 32-bit batched read
+        val b1 = encode(false, ByteOrder.LITTLE_ENDIAN, EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_LEFTALT, 1)
+        val b2 = encode(false, ByteOrder.LITTLE_ENDIAN, EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_M, 0)
+        val dec32 = EvdevEventDecoder(is64Bit = false, byteOrder = ByteOrder.LITTLE_ENDIAN)
+        val out32 = ArrayList<Triple<Int, Int, Int>>()
+        val batch32 = b1 + b2
+        dec32.accept(batch32, batch32.size) { t, c, v -> out32.add(Triple(t, c, v)) }
+        assertEquals(
+            listOf(
+                Triple(EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_LEFTALT, 1),
+                Triple(EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_M, 0)
+            ),
+            out32
+        )
+    }
+
+    @Test fun evdevHotkeyStateAndCapabilitiesFilterWork() {
+        // Keyboard exposing LCTRL(29) + LALT(56) + M(50) in 64-bit word 0.
+        val kbdBits = (1L shl EvdevHotkeyEngine.KEY_LEFTCTRL) or
+            (1L shl EvdevHotkeyEngine.KEY_LEFTALT) or
+            (1L shl EvdevHotkeyEngine.KEY_M)
+        assertTrue(EvdevHotkeyEngine.isKeyboardKeyCapabilities(java.lang.Long.toHexString(kbdBits), 64))
+
+        // Mouse/volume device with only BTN/volume bits in higher words.
+        assertFalse(EvdevHotkeyEngine.isKeyboardKeyCapabilities("1000000000000 0 0", 64))
+        // 32-bit words: wordIndex 1 holds bits 32..63 (LALT=56, M=50), wordIndex 0 holds 0..31 (LCTRL=29).
+        val w1 = (1L shl (EvdevHotkeyEngine.KEY_LEFTALT - 32)) or (1L shl (EvdevHotkeyEngine.KEY_M - 32))
+        val w0 = 1L shl EvdevHotkeyEngine.KEY_LEFTCTRL
+        assertTrue(
+            EvdevHotkeyEngine.isKeyboardKeyCapabilities(
+                "${java.lang.Long.toHexString(w1)} ${java.lang.Long.toHexString(w0)}",
+                32
+            )
+        )
+        // Arrow keys live in bits 105/106 (word 1 on 64-bit: 106 - 64 = 42).
+        val arrowHigh = 1L shl (EvdevHotkeyEngine.KEY_RIGHT - 64)
+        val modsLow = (1L shl EvdevHotkeyEngine.KEY_LEFTCTRL) or (1L shl EvdevHotkeyEngine.KEY_LEFTALT)
+        assertTrue(
+            EvdevHotkeyEngine.isKeyboardKeyCapabilities(
+                "${java.lang.Long.toHexString(arrowHigh)} ${java.lang.Long.toHexString(modsLow)}",
+                64
+            )
+        )
+        assertFalse(EvdevHotkeyEngine.isKeyboardKeyCapabilities("", 64))
+        assertFalse(EvdevHotkeyEngine.isKeyboardKeyCapabilities("not-hex", 64))
+
+        // Hotkey state machine: repeat ignored, cooldown enforced, disconnect clears modifiers.
+        val state = EvdevHotkeyState(cooldownMs = 350L)
+        assertEquals(0, state.onKeyEvent("kbd1", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_LEFTCTRL, 1, 1000L))
+        assertEquals(0, state.onKeyEvent("kbd1", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_LEFTALT, 1, 1005L))
+        assertEquals(
+            EvdevHotkeyEngine.HOTKEY_FLING_RIGHT,
+            state.onKeyEvent("kbd1", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_RIGHT, 1, 1010L)
+        )
+        // Auto-repeat (value=2) and release (value=0) must never fire.
+        assertEquals(0, state.onKeyEvent("kbd1", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_RIGHT, 2, 2000L))
+        assertEquals(0, state.onKeyEvent("kbd1", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_RIGHT, 0, 2010L))
+        // Within cooldown window -> suppressed.
+        assertEquals(0, state.onKeyEvent("kbd1", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_M, 1, 1200L))
+        // After cooldown -> fires.
+        assertEquals(
+            EvdevHotkeyEngine.HOTKEY_FLING_TOGGLE,
+            state.onKeyEvent("kbd1", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_M, 1, 1400L)
+        )
+        // Disconnect clears held modifiers so another device pressing Left does not fire spuriously.
+        state.onDeviceRemoved("kbd1")
+        assertEquals(0, state.onKeyEvent("kbd2", EvdevHotkeyEngine.EV_KEY, EvdevHotkeyEngine.KEY_LEFT, 1, 3000L))
+
+        // Direction mapping for right-edge and left-edge layouts.
+        assertTrue(EvdevHotkeyEngine.resolveFlingDirection(EvdevHotkeyEngine.HOTKEY_FLING_RIGHT, crossingEdgeIsLeft = false, currentlyOnSecondary = false))
+        assertFalse(EvdevHotkeyEngine.resolveFlingDirection(EvdevHotkeyEngine.HOTKEY_FLING_LEFT, crossingEdgeIsLeft = false, currentlyOnSecondary = true))
+        assertFalse(EvdevHotkeyEngine.resolveFlingDirection(EvdevHotkeyEngine.HOTKEY_FLING_RIGHT, crossingEdgeIsLeft = true, currentlyOnSecondary = true))
+        assertTrue(EvdevHotkeyEngine.resolveFlingDirection(EvdevHotkeyEngine.HOTKEY_FLING_LEFT, crossingEdgeIsLeft = true, currentlyOnSecondary = false))
+        assertTrue(EvdevHotkeyEngine.resolveFlingDirection(EvdevHotkeyEngine.HOTKEY_FLING_TOGGLE, crossingEdgeIsLeft = false, currentlyOnSecondary = false))
+        assertFalse(EvdevHotkeyEngine.resolveFlingDirection(EvdevHotkeyEngine.HOTKEY_FLING_TOGGLE, crossingEdgeIsLeft = false, currentlyOnSecondary = true))
+    }
+
+    @Test fun deskCaptureInterceptsFlingShortcutsWithoutBlueLine() {
+        fun locate(rel: String): File = listOf(File(rel), File("app/$rel")).first { it.exists() }
+        val capture = locate("src/main/java/com/padlink/app/extend/DeskCapture.kt").readText()
+        assertTrue(capture.contains("KEYCODE_DPAD_RIGHT"))
+        assertTrue(capture.contains("KEYCODE_DPAD_LEFT"))
+        assertTrue(capture.contains("KEYCODE_M"))
+        val checkedFiles = listOf(
+            "src/main/java/com/padlink/app/extend/DeskCapture.kt",
+            "src/main/java/com/padlink/app/extend/DeskService.kt",
+            "src/main/java/com/padlink/app/extend/DeskActivity.kt",
+            "src/main/java/com/padlink/app/extend/DeskTaskSelector.kt",
+            "src/main/java/com/padlink/app/extend/EvdevHotkeyEngine.kt",
+            "src/main/java/com/padlink/app/extend/EvdevHotkeyMonitor.kt",
+            "src/main/java/com/padlink/app/extend/DisplayInput.kt"
+        )
+        for (rel in checkedFiles) {
+            val src = locate(rel).readText()
+            assertFalse("$rel must not contain blue line color", src.contains("#AA4D9EFF"))
+            assertFalse("$rel must not contain edgeGlow", src.contains("edgeGlow"))
         }
     }
 }

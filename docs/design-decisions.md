@@ -85,6 +85,17 @@
 
 验证：本地 Kotlin 编译（Android API 35 `android.jar` + AIDL 编译桩）零错误零警告；`SessionIoTest`、`ProtocolAndHidTest`、`DeskWireTest` 共 49 项单元测试全部通过。完整 Android APK 构建与双平板真机手感、120Hz 持续帧率、无蓝线跨屏仍待推进。
 
+## 2026-12-29 · 3.2.0 快捷键一键甩屏与小窗优先迁移
+
+调研 GitHub 开源实践（`Xtr126/XtMapper` 的 Kotlin `Os.open/Os.poll` 直读 evdev、`TingYuNya/SmoothNya` 的零进程二进制 evdev 与唤醒管道、`andyjxc/one-step` 与 `mr-biz-apps/4zones` 的 Shizuku `moveRootTaskToDisplay`、`wangzan101/Mika` 的任务迁移、`ccch1mneyyy/dsh-Go#3264` 揭示的 Android 15 虚拟屏 `isFocused` 陷阱）后，针对「一键甩屏（无需无障碍、优先迁移 ColorOS 小窗）」追加以下决策：
+
+| 编号 | 采用方案 | 其他选项 | 取舍与待验证点 |
+|---|---|---|---|
+| 36 | 在 Shizuku UID 2000 `DisplayInputService` 内用纯 Kotlin `Os.open/Os.pipe/Os.poll/Os.read` 实现零进程、零 JNI 的全局 `evdev` 热键监听（`Ctrl+Alt+→/←/M`），按 `/sys/class/input/eventN/device/capabilities/key` 仅打开键盘节点，挂接 `IDisplayHotkeyCallback` 并在客户端死亡时通过 `linkToDeath` 自动释放 fd；捕获态仍维护修饰键状态但屏蔽重复派发 | 新增 `AccessibilityService`（`flagRequestFilterKeyEvents`）、子进程解析 `getevent -l`、写 JNI/C++ so | 零新增权限（避开银行/反诈风控对无障碍服务的拦截）、零子进程与依赖膨胀、断开蓝牙键盘自动清修饰键；部分 ROM 若封锁 `/dev/input` 则静默降级为通知栏/桌面按钮甩屏，需真机实测。 |
+| 37 | 新增 `DeskTaskSelector` 升级 `moveTask` 并提供 `moveTopTask`：优先选择可见的 `FREEFORM`（ColorOS 小窗），再按 `isFocused` 与 `zOrder` 排序且**不硬性过滤** `isFocused == false`（规避 Android 15 虚拟屏恒假陷阱），排除桌面/SystemUI/自身/PiP/多应用分屏根；迁移后重读拓扑校验，若目标仍保持 `FREEFORM` 则尽力调用 `setTaskWindowingMode` / `cmd activity task resize` 全屏化，并尽力转交焦点与自动跟随鼠标进入第二屏 | 仅按 `baseActivity == topActivity` 且 `childTaskIds.singleOrNull()` 过滤、强制要求 `isFocused == true`、直接调 `am start` 兜底 | 兼容带子 Activity 或自由窗口形态的应用，避免误搬分屏容器或新建重复任务；ColorOS 定制小窗容器是否允许直接 `moveRootTaskToDisplay` 及自动全屏化效果仍需双平板真机实测。 |
+
+验证：本地 Kotlin 编译（Android API 35 `android.jar` + AIDL 编译桩）零错误零警告；`SessionIoTest`、`ProtocolAndHidTest`、`DeskWireTest` 共 54 项单元测试全部通过（`0.111s`）。完整 Android Gradle APK 构建与双平板 ColorOS 真机 `/dev/input` 读取权限、小窗迁移与全屏化效果仍待实测。
+
 ## 后续追加格式
 
 时间 / 版本 · 场景 · 采用方案 · 其他选项 · 取舍 · 验证结果或待验证项 · 替代的旧编号（如有）。
