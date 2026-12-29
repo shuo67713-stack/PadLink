@@ -46,6 +46,7 @@ class HostSessionService : Service() {
         const val ACTION_CONNECT = "com.padlink.action.HOST_CONNECT"
         const val ACTION_DISCONNECT = "com.padlink.action.HOST_DISCONNECT"
         const val ACTION_ENTER_REMOTE = "com.padlink.action.HOST_ENTER_REMOTE"
+        const val ACTION_SEND_CLIPBOARD = "com.padlink.action.HOST_SEND_CLIPBOARD"
         const val ACTION_SET_EDGE = "com.padlink.action.HOST_SET_EDGE"
 
         const val EXTRA_IPS = "extra_ips"
@@ -187,6 +188,17 @@ class HostSessionService : Service() {
                 if (isConnected) enterRemoteControl(yRatio = null)
                 return START_STICKY
             }
+            ACTION_SEND_CLIPBOARD -> {
+                val msg = if (!isConnected) {
+                    "未连接被控平板"
+                } else if (sendLocalClipboard(this, force = true)) {
+                    "已发送本机剪贴板"
+                } else {
+                    "剪贴板为空或系统限制后台读取，请划屏自动同步或回主界面点击"
+                }
+                Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+                return START_STICKY
+            }
             ACTION_SET_EDGE -> {
                 crossingEdge = intent.getByteExtra(EXTRA_EDGE, PadLinkProtocol.EDGE_RIGHT)
                 if (isConnected && !isCapturing) {
@@ -262,7 +274,6 @@ class HostSessionService : Service() {
     fun onCaptureExited() {
         isCapturing = false
         edgeGate.onCaptureExited(SystemClock.uptimeMillis(), enteredByEdge = lastEnteredByEdge)
-        enqueueFrame(PadLinkProtocol.MSG_RELEASE_ALL, ByteArray(0))
         if (isConnected) {
             mainHandler.post { attachEdgeStripIfAllowed() }
         }
@@ -535,6 +546,18 @@ class HostSessionService : Service() {
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val enterIntent = PendingIntent.getService(
+            this,
+            2,
+            Intent(this, HostSessionService::class.java).apply { action = ACTION_ENTER_REMOTE },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val clipIntent = PendingIntent.getService(
+            this,
+            3,
+            Intent(this, HostSessionService::class.java).apply { action = ACTION_SEND_CLIPBOARD },
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
         val stopIntent = PendingIntent.getService(
             this,
             1,
@@ -547,6 +570,8 @@ class HostSessionService : Service() {
             .setContentText(contentText)
             .setSmallIcon(android.R.drawable.sym_def_app_icon)
             .setContentIntent(openIntent)
+            .addAction(Notification.Action.Builder(null as Icon?, "切到另一台", enterIntent).build())
+            .addAction(Notification.Action.Builder(null as Icon?, "发剪贴板", clipIntent).build())
             .addAction(Notification.Action.Builder(null as Icon?, "断开", stopIntent).build())
             .setOngoing(true)
             .build()

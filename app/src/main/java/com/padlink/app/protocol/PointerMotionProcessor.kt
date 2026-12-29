@@ -22,6 +22,7 @@ class PointerMotionProcessor(
 ) {
     companion object {
         const val TOUCHPAD_SCROLL_FACTOR = 0.035f
+        const val NO_EVENT_TIME = Long.MIN_VALUE
         private const val TOUCHPAD_REF_WIDTH = 1200f
 
         fun computeTouchpadScale(axisXRange: Float?): Float {
@@ -35,6 +36,9 @@ class PointerMotionProcessor(
     private var residualVScroll = 0f
     private var residualHScroll = 0f
     private var lastButtons = 0
+    private var lastRelEventTimeMs = NO_EVENT_TIME
+    private var lastRelRawDx = 0f
+    private var lastRelRawDy = 0f
 
     private var tpActivePointerId = -1
     private var tpLastX = 0f
@@ -43,7 +47,33 @@ class PointerMotionProcessor(
     private var tpLastAvgX = 0f
     private var tpLastAvgY = 0f
 
-    fun onRelativeMove(rawDx: Float, rawDy: Float, buttons: Int): MousePacket? {
+    @JvmOverloads
+    fun onRelativeMove(
+        rawDx: Float,
+        rawDy: Float,
+        buttons: Int,
+        eventTimeMs: Long = NO_EVENT_TIME,
+        isCompanionButtonEvent: Boolean = false
+    ): MousePacket? {
+        if (eventTimeMs != NO_EVENT_TIME) {
+            if (isCompanionButtonEvent &&
+                (rawDx != 0f || rawDy != 0f) &&
+                eventTimeMs == lastRelEventTimeMs &&
+                rawDx == lastRelRawDx &&
+                rawDy == lastRelRawDy
+            ) {
+                return onButtonsOnly(buttons)
+            }
+            if (rawDx != 0f || rawDy != 0f) {
+                lastRelEventTimeMs = eventTimeMs
+                lastRelRawDx = rawDx
+                lastRelRawDy = rawDy
+            }
+        } else {
+            lastRelEventTimeMs = NO_EVENT_TIME
+            lastRelRawDx = 0f
+            lastRelRawDy = 0f
+        }
         val scale = sensitivity.coerceIn(0.25f, 4.0f)
         residualDx += rawDx * scale
         residualDy += rawDy * scale
@@ -139,6 +169,9 @@ class PointerMotionProcessor(
         residualVScroll = 0f
         residualHScroll = 0f
         lastButtons = 0
+        lastRelEventTimeMs = NO_EVENT_TIME
+        lastRelRawDx = 0f
+        lastRelRawDy = 0f
         tpActivePointerId = -1
         tpTwoFingerActive = false
     }

@@ -1,6 +1,7 @@
 package com.padlink.app.host
 
 import android.content.Context
+import android.content.Intent
 import android.graphics.Color
 import android.graphics.drawable.GradientDrawable
 import android.hardware.input.InputManager
@@ -55,6 +56,8 @@ class HostControlActivity : AppCompatActivity() {
     private var everFocused = false
     private var everCaptured = false
     private var hostClipSynced = false
+    private var currentTargetName = "另一台平板"
+    private var currentCrossingEdge: Byte = PadLinkProtocol.EDGE_RIGHT
 
     private val captureRetryRunnable = Runnable {
         if (!exiting && !everCaptured && hasWindowFocus() && ::capturePad.isInitialized) {
@@ -123,14 +126,9 @@ class HostControlActivity : AppCompatActivity() {
             return
         }
 
-        val targetName = intent.getStringExtra(EXTRA_HOST_NAME).orEmpty()
-            .ifBlank { HostSessionService.targetDisplayName.ifBlank { "另一台平板" } }
-        val crossingEdge = intent.getByteExtra(EXTRA_CROSSING_EDGE, HostSessionService.crossingEdge)
+        refreshSessionConfig(intent)
 
-        pointerProcessor.sensitivity = HostSessionService.pointerSensitivity
-        pointerProcessor.naturalScroll = HostSessionService.naturalScroll
-
-        setContentView(buildTransparentOverlayUi(targetName, crossingEdge))
+        setContentView(buildTransparentOverlayUi(currentTargetName, currentCrossingEdge))
         setupPointerCapture()
         mainHandler.postDelayed(captureTimeoutRunnable, CAPTURE_ACQUIRE_TIMEOUT_MS)
 
@@ -138,8 +136,81 @@ class HostControlActivity : AppCompatActivity() {
         inputManager?.registerInputDeviceListener(inputDeviceListener, mainHandler)
 
         HostSessionService.onRemoteReturnRequested = {
-            exitToHost()
+            exitToHost(fromRemoteReturn = true)
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        disableTransitions()
+
+        if (!HostSessionService.isConnected) {
+            finishSilently()
+            return
+        }
+
+        mainHandler.removeCallbacksAndMessages(null)
+        exiting = false
+        everFocused = false
+        everCaptured = false
+        hostClipSynced = false
+        resetLocalInputState()
+
+        refreshSessionConfig(intent)
+        updateEdgeGlowForCurrentEdge()
+
+        if (!HostSessionService.hasShownCaptureHint) {
+            HostSessionService.hasShownCaptureHint = true
+            flashPillMessage(
+                "直控 $currentTargetName · 往回划 / 点屏 / Ctrl+Alt+Q 切回（双向剪贴板已开启）",
+                durationMs = 2000L
+            )
+        }
+
+        HostSessionService.onRemoteReturnRequested = {
+            exitToHost(fromRemoteReturn = true)
+        }
+
+        mainHandler.postDelayed(captureTimeoutRunnable, CAPTURE_ACQUIRE_TIMEOUT_MS)
+        if (hasWindowFocus() && ::capturePad.isInitialized) {
+            everFocused = true
+            if (!hostClipSynced) {
+                hostClipSynced = true
+                HostSessionService.sendLocalClipboard(this, force = false)
+            }
+            if (capturePad.hasPointerCapture()) {
+                everCaptured = true
+                mainHandler.removeCallbacks(captureTimeoutRunnable)
+            } else {
+                capturePad.requestFocus()
+                capturePad.requestPointerCapture()
+                mainHandler.postDelayed(captureRetryRunnable, CAPTURE_RETRY_MS)
+            }
+        }
+    }
+
+    private fun refreshSessionConfig(sourceIntent: Intent?) {
+        currentTargetName = sourceIntent?.getStringExtra(EXTRA_HOST_NAME).orEmpty()
+            .ifBlank { HostSessionService.targetDisplayName.ifBlank { "另一台平板" } }
+        currentCrossingEdge = sourceIntent?.getByteExtra(EXTRA_CROSSING_EDGE, HostSessionService.crossingEdge)
+            ?: HostSessionService.crossingEdge
+        pointerProcessor.sensitivity = HostSessionService.pointerSensitivity
+        pointerProcessor.naturalScroll = HostSessionService.naturalScroll
+    }
+
+    private fun updateEdgeGlowForCurrentEdge() {
+        if (!::edgeGlow.isInitialized) return
+        val params = edgeGlow.layoutParams as? FrameLayout.LayoutParams
+        val desiredGravity = if (currentCrossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
+        if (params != null && params.gravity != desiredGravity) {
+            params.gravity = desiredGravity
+            edgeGlow.layoutParams = params
+        }
+        edgeGlow.animate().cancel()
+        edgeGlow.alpha = 0.85f
+        mainHandler.removeCallbacks(edgeGlowDimRunnable)
+        mainHandler.postDelayed(edgeGlowDimRunnable, 650L)
     }
 
     private fun buildTransparentOverlayUi(targetName: String, crossingEdge: Byte): View {
@@ -254,7 +325,6 @@ class HostControlActivity : AppCompatActivity() {
             mainHandler.removeCallbacks(captureRetryRunnable)
             mainHandler.removeCallbacks(captureTimeoutRunnable)
         } else if (!exiting && everCaptured) {
-            sendReleaseAll()
             exitToHost()
         }
     }
@@ -303,7 +373,16 @@ class HostControlActivity : AppCompatActivity() {
                     dx += event.getAxisValue(MotionEvent.AXIS_X)
                     dy += event.getAxisValue(MotionEvent.AXIS_Y)
                 }
-                pointerProcessor.onRelativeMove(dx, dy, buttons)?.let(::emitMousePacket)
+                val isCompanionButtonEvent =
+                    event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+                        event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
+                pointerProcessor.onRelativeMove(
+                    dx,
+                    dy,
+                    buttons,
+                    event.eventTime,
+                    isCompanionButtonEvent = isCompanionButtonEvent
+                )?.let(::emitMousePacket)
             }
 
             MotionEvent.ACTION_SCROLL -> {
@@ -353,8 +432,21 @@ class HostControlActivity : AppCompatActivity() {
                 }
             }
 
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.pointerCount == 2) {
+                    val remainIndex = if (event.actionIndex == 0) 1 else 0
+                    pointerProcessor.onTouchpadSingleDown(
+                        event.getPointerId(remainIndex),
+                        event.getX(remainIndex),
+                        event.getY(remainIndex),
+                        buttons
+                    )?.let(::emitMousePacket)
+                } else {
+                    pointerProcessor.onTouchpadPointerReset(buttons)?.let(::emitMousePacket)
+                }
+            }
+
             MotionEvent.ACTION_POINTER_DOWN,
-            MotionEvent.ACTION_POINTER_UP,
             MotionEvent.ACTION_UP -> {
                 pointerProcessor.onTouchpadPointerReset(buttons)?.let(::emitMousePacket)
             }
@@ -452,6 +544,11 @@ class HostControlActivity : AppCompatActivity() {
         HostSessionService.sendFrame(PadLinkProtocol.MSG_MOUSE, report)
     }
 
+    private fun resetLocalInputState() {
+        pointerProcessor.reset()
+        keyboardState.reset()
+    }
+
     private fun sendReleaseAll() {
         pointerProcessor.reset()
         val emptyKb = keyboardState.reset()
@@ -460,12 +557,16 @@ class HostControlActivity : AppCompatActivity() {
         HostSessionService.sendFrame(PadLinkProtocol.MSG_RELEASE_ALL, ByteArray(0))
     }
 
-    private fun exitToHost() {
+    private fun exitToHost(fromRemoteReturn: Boolean = false) {
         if (exiting) return
         exiting = true
         mainHandler.removeCallbacksAndMessages(null)
         HostSessionService.onRemoteReturnRequested = null
-        sendReleaseAll()
+        if (fromRemoteReturn) {
+            resetLocalInputState()
+        } else {
+            sendReleaseAll()
+        }
         runCatching {
             if (::capturePad.isInitialized && capturePad.hasPointerCapture()) {
                 capturePad.releasePointerCapture()
@@ -496,6 +597,7 @@ class HostControlActivity : AppCompatActivity() {
         if (!exiting) {
             exiting = true
             HostSessionService.onRemoteReturnRequested = null
+            sendReleaseAll()
             HostSessionService.instance?.onCaptureExited()
         }
         super.onDestroy()

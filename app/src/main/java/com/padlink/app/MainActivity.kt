@@ -3,6 +3,7 @@ package com.padlink.app
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
 import android.os.Build
@@ -58,6 +59,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var qrHintText: TextView
 
     private var discoveryListener: LanDiscovery.Listener? = null
+    private var lastQrUri: String? = null
+    private var cachedQrBitmap: Bitmap? = null
 
     private val qrScanLauncher = registerForActivityResult(ScanContract()) { result ->
         val raw = result.contents ?: return@registerForActivityResult
@@ -137,6 +140,8 @@ class MainActivity : AppCompatActivity() {
         Shizuku.removeBinderReceivedListener(binderReceivedListener)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeRequestPermissionResultListener(permListener)
+        lastQrUri = null
+        cachedQrBitmap = null
         super.onDestroy()
     }
 
@@ -152,7 +157,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v2.2.0 双平板无缝键鼠"
+            text = "PadLink v2.3.0 双平板无缝键鼠"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
@@ -549,9 +554,25 @@ class MainActivity : AppCompatActivity() {
         }
         val devName = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
         val uri = QrPairing.encodeUri(ips, PadLinkProtocol.CONTROL_PORT, devName)
-        val bmp = QrPairing.generateQrBitmap(uri, 420)
+        val bmp = if (uri == lastQrUri && cachedQrBitmap != null) {
+            cachedQrBitmap
+        } else {
+            val generated = QrPairing.generateQrBitmap(uri, 420)
+            if (generated != null) {
+                lastQrUri = uri
+                cachedQrBitmap = generated
+                qrImageView.setImageBitmap(generated)
+            } else {
+                lastQrUri = null
+                cachedQrBitmap = null
+                qrImageView.setImageDrawable(null)
+            }
+            generated
+        }
         if (bmp != null) {
-            qrImageView.setImageBitmap(bmp)
+            if (qrImageView.drawable == null) {
+                qrImageView.setImageBitmap(bmp)
+            }
             qrHintText.text = "用主控平板点「扫码直连」扫此码\n${ips.joinToString(" / ")}:${PadLinkProtocol.CONTROL_PORT}"
             qrContainer.visibility = View.VISIBLE
         } else {

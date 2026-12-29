@@ -12,6 +12,8 @@ import androidx.annotation.Keep
 import com.padlink.app.IUhidService
 import com.padlink.app.protocol.PadLinkProtocol
 import java.io.FileDescriptor
+import java.lang.reflect.Method
+import java.lang.reflect.Modifier
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.charset.StandardCharsets
@@ -98,6 +100,88 @@ class UhidUserService : IUhidService.Stub {
                 } else null
                 else -> null
             }
+        }
+
+        internal fun sortClipboardMethodsByArityDesc(
+            methods: Array<Method>,
+            methodName: String
+        ): List<Method> {
+            return methods
+                .asSequence()
+                .filter { it.name == methodName }
+                .sortedByDescending { it.parameterTypes.size }
+                .toList()
+        }
+
+        internal fun extractClipboardText(
+            plainText: CharSequence?,
+            coercedText: CharSequence? = null,
+            htmlText: String? = null,
+            uriText: String? = null,
+            maxBytes: Int = PadLinkProtocol.MAX_PAYLOAD_SIZE
+        ): String? {
+            val candidate = listOf(
+                plainText?.toString(),
+                coercedText?.toString(),
+                htmlText,
+                uriText
+            ).firstOrNull { !it.isNullOrEmpty() } ?: return null
+            val utf8 = candidate.toByteArray(StandardCharsets.UTF_8)
+            return if (utf8.size <= maxBytes) candidate else null
+        }
+
+        internal fun tryReadClipboardFromService(
+            svc: Any,
+            pkgCandidates: Array<String>,
+            userId: Int = 0,
+            deviceId: Int = 0,
+            extractText: (Any) -> String?
+        ): String? {
+            val methods = sortClipboardMethodsByArityDesc(svc.javaClass.methods, "getPrimaryClip")
+            for (method in methods) {
+                if (!Modifier.isPublic(method.declaringClass.modifiers)) {
+                    runCatching { method.isAccessible = true }
+                }
+                for (pkg in pkgCandidates) {
+                    val args = buildGetPrimaryClipArgs(method.parameterTypes, pkg, userId, deviceId)
+                        ?: break
+                    try {
+                        // AOSP ClipboardService silently returns null on package mismatch instead of throwing
+                        val rawClip = method.invoke(svc, *args) ?: continue
+                        val text = extractText(rawClip) ?: continue
+                        if (text.isNotEmpty()) return text
+                    } catch (_: Throwable) {
+                        // Try next package identity or Android API overload
+                    }
+                }
+            }
+            return null
+        }
+
+        internal fun tryWriteClipboardToService(
+            svc: Any,
+            clip: ClipData?,
+            pkgCandidates: Array<String>,
+            userId: Int = 0,
+            deviceId: Int = 0
+        ): Boolean {
+            val methods = sortClipboardMethodsByArityDesc(svc.javaClass.methods, "setPrimaryClip")
+            for (method in methods) {
+                if (!Modifier.isPublic(method.declaringClass.modifiers)) {
+                    runCatching { method.isAccessible = true }
+                }
+                for (pkg in pkgCandidates) {
+                    val args = buildSetPrimaryClipArgs(method.parameterTypes, clip, pkg, userId, deviceId)
+                        ?: break
+                    try {
+                        method.invoke(svc, *args)
+                        return true
+                    } catch (_: Throwable) {
+                        // Try next package identity or Android API overload
+                    }
+                }
+            }
+            return false
         }
     }
 
@@ -213,30 +297,16 @@ class UhidUserService : IUhidService.Stub {
     override fun readClipboard(): String? {
         synchronized(clipboardLock) {
             val svc = getClipboardInterfaceLocked() ?: return null
-            val userId = 0
-            val defaultDeviceId = 0
             val pkgCandidates = clipboardPackageCandidates()
-            val methods = svc.javaClass.methods.filter { it.name == "getPrimaryClip" }
-            for (pkg in pkgCandidates) {
-                for (method in methods) {
-                    val args = buildGetPrimaryClipArgs(method.parameterTypes, pkg, userId, defaultDeviceId)
-                        ?: continue
-                    try {
-                        val clip = method.invoke(svc, *args) as? ClipData ?: return null
-                        if (clip.itemCount <= 0) return null
-                        val item = clip.getItemAt(0) ?: return null
-                        val text = item.text?.toString()
-                            ?: serviceContext?.let { runCatching { item.coerceToText(it)?.toString() }.getOrNull() }
-                            ?: return null
-                        if (text.isEmpty()) return null
-                        val utf8 = text.toByteArray(StandardCharsets.UTF_8)
-                        return if (utf8.size <= PadLinkProtocol.MAX_PAYLOAD_SIZE) text else null
-                    } catch (_: Throwable) {
-                        // Try next package identity or Android API overload
-                    }
-                }
+            return tryReadClipboardFromService(
+                svc = svc,
+                pkgCandidates = pkgCandidates,
+                userId = 0,
+                deviceId = 0
+            ) { rawClip ->
+                val clip = rawClip as? ClipData ?: return@tryReadClipboardFromService null
+                extractTextFromClipData(clip)
             }
-            return null
         }
     }
 
@@ -245,24 +315,41 @@ class UhidUserService : IUhidService.Stub {
             if (text.isNullOrEmpty()) return false
             val svc = getClipboardInterfaceLocked() ?: return false
             val clip = ClipData.newPlainText("PadLink", text)
-            val userId = 0
-            val defaultDeviceId = 0
-            val pkgCandidates = clipboardPackageCandidates()
-            val methods = svc.javaClass.methods.filter { it.name == "setPrimaryClip" }
-            for (pkg in pkgCandidates) {
-                for (method in methods) {
-                    val args = buildSetPrimaryClipArgs(method.parameterTypes, clip, pkg, userId, defaultDeviceId)
-                        ?: continue
-                    try {
-                        method.invoke(svc, *args)
-                        return true
-                    } catch (_: Throwable) {
-                        // Try next package identity or Android API overload
-                    }
-                }
-            }
-            return false
+            return tryWriteClipboardToService(
+                svc = svc,
+                clip = clip,
+                pkgCandidates = clipboardPackageCandidates(),
+                userId = 0,
+                deviceId = 0
+            )
         }
+    }
+
+    private fun extractTextFromClipData(clip: ClipData): String? {
+        val count = clip.itemCount
+        if (count <= 0) return null
+        for (i in 0 until count) {
+            val item = clip.getItemAt(i) ?: continue
+            val plain = item.text
+            val coerced = if (plain.isNullOrEmpty()) {
+                serviceContext?.let { ctx ->
+                    runCatching { item.coerceToText(ctx) }.getOrNull()
+                }
+            } else {
+                null
+            }
+            val needFallback = plain.isNullOrEmpty() && coerced.isNullOrEmpty()
+            val html = if (needFallback) item.htmlText else null
+            val uri = if (needFallback) item.uri?.toString() else null
+            val text = extractClipboardText(
+                plainText = plain,
+                coercedText = coerced,
+                htmlText = html,
+                uriText = uri
+            )
+            if (text != null) return text
+        }
+        return null
     }
 
     private fun clipboardPackageCandidates(): Array<String> {

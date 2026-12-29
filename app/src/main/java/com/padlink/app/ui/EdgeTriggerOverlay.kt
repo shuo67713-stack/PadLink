@@ -103,7 +103,7 @@ class EdgeTriggerOverlay(
             refreshGeometry()
             return true
         }
-        hide()
+        hide(notifyExit = false)
 
         currentEdge = edge
         val params = buildLayoutParams(edge)
@@ -149,11 +149,13 @@ class EdgeTriggerOverlay(
         runCatching { windowManager.updateViewLayout(v, params) }
     }
 
-    fun hide() {
+    fun hide(notifyExit: Boolean = true) {
         val v = stripView ?: return
         stripView = null
         runCatching { windowManager.removeViewImmediate(v) }
-        onHoverStateChanged(false, 0.5f)
+        if (notifyExit) {
+            onHoverStateChanged(false, 0.5f)
+        }
     }
 
     private fun buildLayoutParams(edge: Byte): WindowManager.LayoutParams {

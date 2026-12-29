@@ -8,6 +8,7 @@ import android.view.MotionEvent
 import com.padlink.app.host.HostSessionService
 import com.padlink.app.net.LanDiscovery
 import com.padlink.app.net.QrPairing
+import com.padlink.app.protocol.EntrySnapAligner
 import com.padlink.app.protocol.HidKeyMapper
 import com.padlink.app.protocol.HidKeyboardState
 import com.padlink.app.protocol.HostEdgeGate
@@ -527,5 +528,280 @@ class ProtocolAndHidTest {
         assertTrue(aidl.contains("oneway void releaseAll() = 4;"))
         assertTrue(aidl.contains("String readClipboard() = 7;"))
         assertTrue(aidl.contains("boolean writeClipboard(String text) = 8;"))
+    }
+
+    @Test
+    fun pointerMotionProcessorDeduplicatesSameTimestampCompanionClickDelta() {
+        val proc = PointerMotionProcessor(sensitivity = 1.0f, naturalScroll = false)
+
+        // 1000Hz mouse steady motion: two ACTION_MOVE events in the same millisecond with identical (dx, dy)
+        // must BOTH be preserved (isCompanionButtonEvent = false never deduplicates moves).
+        val move1 = proc.onRelativeMove(2f, -1f, buttons = 0, eventTimeMs = 900L, isCompanionButtonEvent = false)
+        assertNotNull(move1)
+        assertEquals(2, move1!!.dx)
+        assertEquals(-1, move1.dy)
+
+        val move2 = proc.onRelativeMove(2f, -1f, buttons = 0, eventTimeMs = 900L, isCompanionButtonEvent = false)
+        assertNotNull(move2)
+        assertEquals(2, move2!!.dx)
+        assertEquals(-1, move2.dy)
+
+        // Same-sync ACTION_DOWN + companion ACTION_BUTTON_PRESS share eventTime and (dx, dy): must not double-apply
+        val down = proc.onRelativeMove(6f, -4f, buttons = 1, eventTimeMs = 1000L, isCompanionButtonEvent = false)
+        assertNotNull(down)
+        assertEquals(1, down!!.buttons)
+        assertEquals(6, down.dx)
+        assertEquals(-4, down.dy)
+
+        val pressCompanion = proc.onRelativeMove(
+            6f,
+            -4f,
+            buttons = 1,
+            eventTimeMs = 1000L,
+            isCompanionButtonEvent = true
+        )
+        assertNull(pressCompanion)
+
+        // Same-sync ACTION_UP + companion ACTION_BUTTON_RELEASE with updated button mask suppresses
+        // duplicate delta while still emitting the button-only change packet
+        val releaseFirst = proc.onRelativeMove(4f, 2f, buttons = 1, eventTimeMs = 1016L, isCompanionButtonEvent = false)
+        assertNotNull(releaseFirst)
+        assertEquals(4, releaseFirst!!.dx)
+        assertEquals(2, releaseFirst.dy)
+
+        val releaseCompanion = proc.onRelativeMove(
+            4f,
+            2f,
+            buttons = 0,
+            eventTimeMs = 1016L,
+            isCompanionButtonEvent = true
+        )
+        assertNotNull(releaseCompanion)
+        assertEquals(0, releaseCompanion!!.buttons)
+        assertEquals(0, releaseCompanion.dx)
+        assertEquals(0, releaseCompanion.dy)
+
+        // Standalone button packet at a different timestamp preserves its attached movement
+        val standaloneBtnMove = proc.onRelativeMove(
+            4f,
+            2f,
+            buttons = 2,
+            eventTimeMs = 1032L,
+            isCompanionButtonEvent = true
+        )
+        assertNotNull(standaloneBtnMove)
+        assertEquals(2, standaloneBtnMove!!.buttons)
+        assertEquals(4, standaloneBtnMove.dx)
+        assertEquals(2, standaloneBtnMove.dy)
+
+        // Reset clears dedup state so the same timestamp/delta is accepted in a fresh session
+        proc.reset()
+        val afterReset = proc.onRelativeMove(
+            4f,
+            2f,
+            buttons = 0,
+            eventTimeMs = 1032L,
+            isCompanionButtonEvent = true
+        )
+        assertNotNull(afterReset)
+        assertEquals(4, afterReset!!.dx)
+        assertEquals(2, afterReset.dy)
+    }
+
+    @Test
+    fun touchpadTwoFingerLiftReanchorsRemainingFingerWithoutJumpOrDroppedFrame() {
+        val proc = PointerMotionProcessor(sensitivity = 1.0f, naturalScroll = false)
+        val scale = PointerMotionProcessor.computeTouchpadScale(2400f) // 0.5f
+
+        // Two-finger scroll session
+        assertNull(proc.onTouchpadTwoFingerMove(avgX = 800f, avgY = 500f, scrollScale = 0.05f, buttons = 0))
+        val scroll = proc.onTouchpadTwoFingerMove(avgX = 800f, avgY = 460f, scrollScale = 0.05f, buttons = 0)
+        assertNotNull(scroll)
+        assertEquals(-2, scroll!!.vscroll)
+
+        // ACTION_POINTER_UP with 1 remaining finger immediately re-anchors via onTouchpadSingleDown
+        assertNull(proc.onTouchpadSingleDown(pointerId = 1, x = 920f, y = 480f, buttons = 0))
+
+        // Very first single-finger ACTION_MOVE immediately emits exact relative delta (no dropped frame, no jump)
+        val firstMove = proc.onTouchpadSingleMove(pointerId = 1, x = 940f, y = 492f, touchpadScale = scale, buttons = 0)
+        assertNotNull(firstMove)
+        assertEquals(10, firstMove!!.dx)
+        assertEquals(6, firstMove.dy)
+    }
+
+    @Test
+    fun entrySnapAlignerBuffersPureMoveFlushesOnButtonOrScrollAndSupportsCancel() {
+        val aligner = EntrySnapAligner()
+        val jump = PadLinkProtocol.encodeMouseReport(0, dx = 30, dy = 400)
+
+        // 1) Pure movement inside 45ms window is buffered and merged into one report on timeout
+        val gen1 = aligner.beginAlign(jump)
+        assertNotNull(gen1)
+        assertTrue(aligner.isPending())
+
+        val m1 = aligner.onMouseReport(PadLinkProtocol.encodeMouseReport(0, dx = 5, dy = -10))
+        assertTrue(m1.reportsToSend.isEmpty())
+        assertFalse(m1.cancelScheduledTimeout)
+
+        val m2 = aligner.onMouseReport(PadLinkProtocol.encodeMouseReport(0, dx = -2, dy = 15))
+        assertTrue(m2.reportsToSend.isEmpty())
+        assertFalse(m2.cancelScheduledTimeout)
+
+        // Stale generation timeout is ignored
+        assertNull(aligner.onTimeout(gen1!! - 1))
+
+        // Matching generation timeout emits single merged jump + buffered report
+        val merged = aligner.onTimeout(gen1)
+        assertNotNull(merged)
+        assertFalse(aligner.isPending())
+        assertEquals(0, PadLinkProtocol.decodeMouseButtons(merged!!))
+        assertEquals(33, PadLinkProtocol.decodeMouseDx(merged))
+        assertEquals(405, PadLinkProtocol.decodeMouseDy(merged))
+
+        // Once alignment finishes, mouse reports pass straight through
+        val passthrough = PadLinkProtocol.encodeMouseReport(0, dx = 7, dy = -3)
+        val direct = aligner.onMouseReport(passthrough)
+        assertEquals(1, direct.reportsToSend.size)
+        assertFalse(direct.cancelScheduledTimeout)
+        assertArrayEquals(passthrough, direct.reportsToSend[0])
+
+        // 2) Button press during window cancels timeout and flushes [mergedMove, clickReport] in order
+        val gen2 = aligner.beginAlign(PadLinkProtocol.encodeMouseReport(0, dx = 20, dy = 100))
+        assertNotNull(gen2)
+        assertTrue(aligner.onMouseReport(PadLinkProtocol.encodeMouseReport(0, dx = 4, dy = -5)).reportsToSend.isEmpty())
+
+        val click = PadLinkProtocol.encodeMouseReport(1, dx = 0, dy = 0)
+        val flushedOnClick = aligner.onMouseReport(click)
+        assertTrue(flushedOnClick.cancelScheduledTimeout)
+        assertFalse(aligner.isPending())
+        assertEquals(2, flushedOnClick.reportsToSend.size)
+        assertEquals(24, PadLinkProtocol.decodeMouseDx(flushedOnClick.reportsToSend[0]))
+        assertEquals(95, PadLinkProtocol.decodeMouseDy(flushedOnClick.reportsToSend[0]))
+        assertArrayEquals(click, flushedOnClick.reportsToSend[1])
+        assertNull(aligner.onTimeout(gen2!!))
+
+        // 3) Scroll during window also flushes immediately
+        val gen3 = aligner.beginAlign(PadLinkProtocol.encodeMouseReport(0, dx = -15, dy = 50))
+        assertNotNull(gen3)
+        val scroll = PadLinkProtocol.encodeMouseReport(0, dx = 0, dy = 0, vscroll = -2)
+        val flushedOnScroll = aligner.onMouseReport(scroll)
+        assertTrue(flushedOnScroll.cancelScheduledTimeout)
+        assertEquals(2, flushedOnScroll.reportsToSend.size)
+        assertEquals(-15, PadLinkProtocol.decodeMouseDx(flushedOnScroll.reportsToSend[0]))
+        assertEquals(50, PadLinkProtocol.decodeMouseDy(flushedOnScroll.reportsToSend[0]))
+        assertArrayEquals(scroll, flushedOnScroll.reportsToSend[1])
+        assertNull(aligner.onTimeout(gen3!!))
+
+        // 4) cancel() clears pending window and buffered deltas
+        val gen4 = aligner.beginAlign(PadLinkProtocol.encodeMouseReport(0, dx = 10, dy = 20))
+        assertNotNull(gen4)
+        aligner.onMouseReport(PadLinkProtocol.encodeMouseReport(0, dx = 8, dy = 8))
+        aligner.cancel()
+        assertFalse(aligner.isPending())
+        assertNull(aligner.onTimeout(gen4!!))
+
+        // Null or zero-delta jump does not enter pending state
+        assertNull(aligner.beginAlign(null))
+        assertNull(aligner.beginAlign(PadLinkProtocol.EMPTY_MOUSE_REPORT))
+    }
+
+    @Suppress("unused")
+    private class FakeClipboardService {
+        val getCalls = mutableListOf<String>()
+        val setCalls = mutableListOf<String>()
+
+        fun getPrimaryClip(pkg: String, attrTag: String?, userId: Int, deviceId: Int): Any? {
+            getCalls += "4:$pkg:$userId:$deviceId"
+            // Simulate AOSP ClipboardService silently returning null on package mismatch
+            return if (pkg == "android") "FromColorOS15" else null
+        }
+
+        fun getPrimaryClip(pkg: String, attrTag: String?, userId: Int): Any? {
+            getCalls += "3:$pkg:$userId"
+            return "LegacyClip"
+        }
+
+        fun setPrimaryClip(clip: ClipData?, pkg: String, attrTag: String?, userId: Int, deviceId: Int) {
+            setCalls += "5:$pkg:$userId:$deviceId"
+            if (pkg == "com.android.shell") {
+                throw SecurityException("package mismatch")
+            }
+        }
+
+        fun setPrimaryClip(clip: ClipData?, pkg: String, attrTag: String?, userId: Int) {
+            setCalls += "4:$pkg:$userId"
+        }
+    }
+
+    @Test
+    fun uhidClipboardOverloadSortingFallbackExtractionAndSilentNullRetryWork() {
+        val fake = FakeClipboardService()
+
+        // Methods are sorted by parameter count descending so Android 14/15 overloads match first
+        val getMethods = UhidUserService.sortClipboardMethodsByArityDesc(fake.javaClass.methods, "getPrimaryClip")
+        assertEquals(listOf(4, 3), getMethods.map { it.parameterTypes.size })
+
+        val setMethods = UhidUserService.sortClipboardMethodsByArityDesc(fake.javaClass.methods, "setPrimaryClip")
+        assertEquals(listOf(5, 4), setMethods.map { it.parameterTypes.size })
+
+        // Silent null on first package candidate must NOT abort early; retries next candidate and succeeds
+        val read = UhidUserService.tryReadClipboardFromService(
+            svc = fake,
+            pkgCandidates = arrayOf("com.android.shell", "android"),
+            userId = 0,
+            deviceId = 0
+        ) { it as? String }
+        assertEquals("FromColorOS15", read)
+        assertEquals(listOf("4:com.android.shell:0:0", "4:android:0:0"), fake.getCalls)
+
+        // Write tries 5-arg overload first and falls back to next package candidate on SecurityException
+        val wrote = UhidUserService.tryWriteClipboardToService(
+            svc = fake,
+            clip = null,
+            pkgCandidates = arrayOf("com.android.shell", "android"),
+            userId = 0,
+            deviceId = 0
+        )
+        assertTrue(wrote)
+        assertEquals(listOf("5:com.android.shell:0:0", "5:android:0:0"), fake.setCalls)
+
+        // Pure text extraction priority: plainText -> coercedText -> htmlText -> uriText + size guard
+        assertEquals("plain", UhidUserService.extractClipboardText("plain", "coerced", "<b>html</b>", "https://a"))
+        assertEquals("coerced", UhidUserService.extractClipboardText("", "coerced", "<b>html</b>", "https://a"))
+        assertEquals("<b>html</b>", UhidUserService.extractClipboardText(null, "", "<b>html</b>", "https://a"))
+        assertEquals("https://a", UhidUserService.extractClipboardText(null, null, "", "https://a"))
+        assertNull(UhidUserService.extractClipboardText(null, null, null, null))
+        assertNull(
+            UhidUserService.extractClipboardText(
+                plainText = "x".repeat(PadLinkProtocol.MAX_PAYLOAD_SIZE + 1)
+            )
+        )
+    }
+
+    @Test
+    fun silentEdgeSwitchPreservesHostEdgeGateAntiBounceCooldown() {
+        val gate = HostEdgeGate(returnCooldownMs = 650L)
+        gate.onCaptureExited(nowMs = 5000L, enteredByEdge = true)
+
+        // Cursor observed parked inside edge strip during cooldown -> arms requireExitBeforeReenter
+        assertFalse(gate.onEdgeHover(inEdge = true, nowMs = 5100L))
+
+        // Silent edge switch (EdgeTriggerOverlay.show calls hide(notifyExit = false)) does NOT emit onEdgeHover(false),
+        // so cooldown anti-bounce protection stays intact even after cooldown window expires
+        assertFalse(gate.onEdgeHover(inEdge = true, nowMs = 5800L))
+
+        // Only a genuine cursor exit followed by deliberate re-entry unlocks crossing
+        assertFalse(gate.onEdgeHover(inEdge = false, nowMs = 5850L))
+        assertTrue(gate.onEdgeHover(inEdge = true, nowMs = 5900L))
+
+        // Source-level regression guard verifying EdgeTriggerOverlay.show uses silent hide(notifyExit = false)
+        val overlayFile = listOf(
+            File("src/main/java/com/padlink/app/ui/EdgeTriggerOverlay.kt"),
+            File("app/src/main/java/com/padlink/app/ui/EdgeTriggerOverlay.kt")
+        ).firstOrNull { it.exists() }
+        assertNotNull("EdgeTriggerOverlay.kt should exist", overlayFile)
+        val src = overlayFile!!.readText()
+        assertTrue(src.contains("fun hide(notifyExit: Boolean = true)"))
+        assertTrue(src.contains("hide(notifyExit = false)"))
     }
 }
