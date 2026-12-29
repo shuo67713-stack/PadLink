@@ -19,8 +19,6 @@ import kotlin.math.roundToInt
 /** One stream per instance. The caller owns the Surface and supplies complete access units. */
 class DisplayDecoder(private val surface: Surface) : Closeable {
     companion object {
-        private const val WIDTH = 1920
-        private const val HEIGHT = 1200
         private val rates = listOf(120, 90, 60)
 
         private data class Candidate(val name: String, val rates: List<Int>, val lowLatency: Boolean)
@@ -34,7 +32,7 @@ class DisplayDecoder(private val surface: Surface) : Closeable {
                 !name.contains(".sw.") && !name.contains(".sw.dec") && !name.contains(".hevcswvdec")
         }
 
-        private fun candidates(mime: String): List<Candidate> {
+        private fun candidates(mime: String, width: Int, height: Int): List<Candidate> {
             if (mime != MediaFormat.MIMETYPE_VIDEO_AVC && mime != MediaFormat.MIMETYPE_VIDEO_HEVC) return emptyList()
             val infos = try {
                 MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
@@ -46,7 +44,8 @@ class DisplayDecoder(private val surface: Surface) : Closeable {
                     if (info.isEncoder || !hardware(info) || mime !in info.supportedTypes) return@mapNotNull null
                     val caps = info.getCapabilitiesForType(mime)
                     val video = caps.videoCapabilities ?: return@mapNotNull null
-                    val supported = rates.filter { video.areSizeAndRateSupported(WIDTH, HEIGHT, it.toDouble()) }
+                    if (width % video.widthAlignment != 0 || height % video.heightAlignment != 0) return@mapNotNull null
+                    val supported = rates.filter { video.areSizeAndRateSupported(width, height, it.toDouble()) }
                     val lowLatency = Build.VERSION.SDK_INT >= 30 &&
                         caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_LowLatency)
                     Candidate(info.name, supported, lowLatency)
@@ -57,7 +56,8 @@ class DisplayDecoder(private val surface: Surface) : Closeable {
         }
 
         /** Advertised decoder limits, not a benchmark or the display's refresh rate. */
-        fun maxFps(mime: String): Int = candidates(mime).maxOfOrNull { it.rates.firstOrNull() ?: 0 } ?: 0
+        fun maxFps(mime: String, width: Int, height: Int): Int =
+            candidates(mime, width, height).maxOfOrNull { it.rates.firstOrNull() ?: 0 } ?: 0
 
         /** Call on the UI thread. A non-positive fps clears the window's mode preference. */
         fun preferRefresh(window: Window, fps: Int) {
@@ -66,8 +66,12 @@ class DisplayDecoder(private val surface: Surface) : Closeable {
                 attrs.preferredDisplayModeId = 0
                 attrs.preferredRefreshRate = 0f
             } else {
-                @Suppress("DEPRECATION")
-                val display = window.decorView.display ?: window.windowManager.defaultDisplay
+                val display = if (Build.VERSION.SDK_INT >= 30) {
+                    window.decorView.display ?: window.context.display
+                } else {
+                    @Suppress("DEPRECATION")
+                    window.windowManager.defaultDisplay
+                } ?: return
                 val current = display.mode
                 val modes = display.supportedModes.filter {
                     it.physicalWidth == current.physicalWidth && it.physicalHeight == current.physicalHeight
@@ -113,29 +117,42 @@ class DisplayDecoder(private val surface: Surface) : Closeable {
     }
 
     @Synchronized
-    fun start(mime: String, fps: Int) {
+    fun start(mime: String, width: Int, height: Int, fps: Int, fullRange: Boolean = false) {
         check(!closed && worker == null) { "Decoder already started or closed" }
         check(surface.isValid) { "Invalid decoder surface" }
-        val choices = candidates(mime).filter { fps in it.rates }
-        require(choices.isNotEmpty()) { "No hardware decoder for $mime ${WIDTH}x$HEIGHT@$fps" }
+        val choices = candidates(mime, width, height).filter { fps in it.rates }
+        require(choices.isNotEmpty()) { "No hardware decoder for $mime ${width}x$height@$fps" }
         val thread = HandlerThread("PadLink-Decode").apply { start() }
         worker = thread
         try {
             val handler = Handler(thread.looper)
             var lastError: Exception? = null
             for (choice in choices) {
-                // Some vendors advertise low latency but reject the optional format key.
-                for (lowLatency in listOf(choice.lowLatency, false).distinct()) {
+                // Some vendors advertise low latency or full-range aspects but reject the optional format keys.
+                for (tuned in listOf(true, false)) {
                     var codec: MediaCodec? = null
                     try {
                         val decoder = MediaCodec.createByCodecName(choice.name)
                         codec = decoder
                         val session = Session(decoder)
-                        val format = MediaFormat.createVideoFormat(mime, WIDTH, HEIGHT).apply {
+                        val format = MediaFormat.createVideoFormat(mime, width, height).apply {
                             setInteger(MediaFormat.KEY_FRAME_RATE, fps)
                             setInteger(MediaFormat.KEY_PRIORITY, 0)
                             setInteger(MediaFormat.KEY_OPERATING_RATE, fps)
-                            if (Build.VERSION.SDK_INT >= 30 && lowLatency) setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                            if (tuned) {
+                                setInteger(
+                                    MediaFormat.KEY_MAX_INPUT_SIZE,
+                                    maxOf((width.toLong() * height / 2L).toInt(), 2 * 1024 * 1024)
+                                )
+                                setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                                setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                                if (fullRange) {
+                                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                                }
+                                if (Build.VERSION.SDK_INT >= 30 && choice.lowLatency) {
+                                    setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
+                                }
+                            }
                         }
                         decoder.setCallback(session, handler)
                         decoder.configure(format, surface, null, 0)

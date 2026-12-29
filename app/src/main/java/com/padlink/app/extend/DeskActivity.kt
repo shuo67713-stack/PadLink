@@ -4,7 +4,9 @@ import android.app.*
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Color
+import android.os.Build
 import android.os.Bundle
+import android.view.Display
 import android.view.Gravity
 import android.widget.*
 import com.journeyapps.barcodescanner.ScanOptions
@@ -19,6 +21,7 @@ class DeskActivity : Activity() {
     private lateinit var viewer: Button
     private lateinit var actions: LinearLayout
     private lateinit var rates: Spinner
+    private lateinit var qualities: Spinner
     private lateinit var avcOnly: CheckBox
     private val refresh: () -> Unit = { update() }
     private var homeShown = -1
@@ -42,6 +45,14 @@ class DeskActivity : Activity() {
         viewer = button(root,"作为第二屏 · 显示配对码") { startActivity(Intent(this, ViewerActivity::class.java)) }
         rates = Spinner(this).apply {
             adapter = ArrayAdapter(this@DeskActivity, android.R.layout.simple_spinner_dropdown_item, listOf("自动 · 最高 120 Hz", "最高 90 Hz", "最高 60 Hz"))
+            setBackgroundColor(Color.LTGRAY); root.addView(this)
+        }
+        qualities = Spinner(this).apply {
+            adapter = ArrayAdapter(
+                this@DeskActivity,
+                android.R.layout.simple_spinner_dropdown_item,
+                listOf("画质：原画（原生点对点 · 高码率）", "画质：高刷均衡（同帧率最高清）", "画质：流畅省带宽（最高 1080P）")
+            )
             setBackgroundColor(Color.LTGRAY); root.addView(this)
         }
         avcOnly = CheckBox(this).apply { text = "仅用 H.264（默认同档优先 H.265）"; setTextColor(Color.WHITE); root.addView(this) }
@@ -69,8 +80,13 @@ class DeskActivity : Activity() {
         if (requestCode != 302 || resultCode != RESULT_OK) return
         val raw = data?.getStringExtra("SCAN_RESULT").orEmpty()
         if (DeskInvite.parse(raw) == null) { DeskService.message = "请扫描无线扩展桌面专用二维码"; return }
-        startForegroundService(Intent(this, DeskService::class.java).putExtra("invite",raw)
-            .putExtra("fps",intArrayOf(120,90,60)[rates.selectedItemPosition]).putExtra("hevc",!avcOnly.isChecked))
+        startForegroundService(
+            Intent(this, DeskService::class.java)
+                .putExtra("invite", raw)
+                .putExtra("fps", intArrayOf(120, 90, 60)[rates.selectedItemPosition])
+                .putExtra("quality", qualities.selectedItemPosition)
+                .putExtra("hevc", !avcOnly.isChecked)
+        )
     }
     override fun onResume() { super.onResume(); DeskService.changed = refresh; update() }
     override fun onPause() { if (DeskService.changed === refresh) DeskService.changed = null; super.onPause() }
@@ -78,7 +94,7 @@ class DeskActivity : Activity() {
     private fun update() {
         val desk = DeskService.current
         val available = desk == null && !HostSessionService.isRunning && !ReceiverService.isRunning
-        host.isEnabled = available; viewer.isEnabled = available; rates.isEnabled = available; avcOnly.isEnabled = available
+        host.isEnabled = available; viewer.isEnabled = available; rates.isEnabled = available; qualities.isEnabled = available; avcOnly.isEnabled = available
         actions.visibility = if (desk == null) android.view.View.GONE else android.view.View.VISIBLE
         info.text = listOfNotNull(desk?.format,DeskService.message).joinToString("\n")
         val screen = desk?.display ?: return
@@ -118,9 +134,19 @@ class DeskActivity : Activity() {
 }
 
 class DeskHome : Activity() {
+    private fun currentDisplayId(): Int = if (Build.VERSION.SDK_INT >= 30) {
+        display?.displayId ?: Display.INVALID_DISPLAY
+    } else {
+        legacyDisplayId()
+    }
+
+    @Suppress("DEPRECATION")
+    private fun legacyDisplayId(): Int = windowManager.defaultDisplay.displayId
+
     override fun onCreate(state: Bundle?) {
         super.onCreate(state)
-        if (windowManager.defaultDisplay.displayId != DeskService.current?.display?.displayId || windowManager.defaultDisplay.displayId <= 0) { finish(); return }
+        val id = currentDisplayId()
+        if (id != DeskService.current?.display?.displayId || id <= 0) { finish(); return }
         setContentView(TextView(this).apply {
             text = "PadLink    /    第二屏已连接\n\n在主控选择应用，或将已有任务移到此处"
             gravity = Gravity.CENTER; textSize = 24f; setTextColor(Color.WHITE); setBackgroundColor(Color.rgb(19,32,48))
@@ -128,6 +154,6 @@ class DeskHome : Activity() {
     }
     override fun onResume() {
         super.onResume()
-        if (windowManager.defaultDisplay.displayId <= 0 || DeskService.current == null) finish()
+        if (currentDisplayId() <= 0 || DeskService.current == null) finish()
     }
 }

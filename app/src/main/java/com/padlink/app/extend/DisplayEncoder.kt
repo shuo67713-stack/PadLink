@@ -9,6 +9,8 @@ import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.os.Build
+import android.os.Bundle
+import android.util.Range
 import android.view.Display
 import android.view.Surface
 import java.io.ByteArrayOutputStream
@@ -24,24 +26,41 @@ class DisplayEncoder(context: Context) : Closeable {
     private var codec: MediaCodec? = null
     private var surface: Surface? = null
     private var virtual: VirtualDisplay? = null
+    private var activeBitrateRange: Range<Int>? = null
 
+    var width = 0
+        private set
+    var height = 0
+        private set
+    var dpi = 0
+        private set
     var fps = 0
         private set
     var mime = ""
         private set
+    var fullRange = false
+        private set
+    @Volatile var bitrate = 0
+        private set
 
-    /** Independent receiver ceilings; a ceiling below 60 disables that codec. */
-    @JvmOverloads
-    fun start(maxFps: Int, allowHevc: Boolean, avcMaxFps: Int = maxFps): Display = synchronized(lock) {
+    internal fun start(
+        profiles: List<DeskProfile>,
+        maxFps: Int,
+        allowHevc: Boolean,
+        quality: DeskQuality = DeskQuality.SHARP
+    ): Display = synchronized(lock) {
         check(!closed && codec == null)
         val encoders = MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos.filter {
             it.isEncoder && hardware(it)
         }
+        val attempts = DeskTuning.planAttempts(profiles, maxFps, quality)
+        var systemRateCap = Int.MAX_VALUE
         var failure: Exception? = null
-        rates@ for (rate in listOf(120, 90, 60)) {
+        attempts@ for ((profile, rate) in attempts) {
+            if (rate > 60 && rate > systemRateCap) continue
             for (type in listOf(MediaFormat.MIMETYPE_VIDEO_HEVC, MediaFormat.MIMETYPE_VIDEO_AVC)) {
                 val hevc = type == MediaFormat.MIMETYPE_VIDEO_HEVC
-                if (hevc && (!allowHevc || rate > maxFps) || !hevc && rate > avcMaxFps) continue
+                if (hevc && (!allowHevc || rate > profile.hevcMaxFps) || !hevc && rate > profile.avcMaxFps) continue
                 for (info in encoders) {
                     if (type !in info.supportedTypes) continue
                     val caps = try {
@@ -52,25 +71,60 @@ class DisplayEncoder(context: Context) : Closeable {
                     }
                     val video = caps.videoCapabilities ?: continue
                     if (MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface !in caps.colorFormats ||
-                        !video.areSizeAndRateSupported(WIDTH, HEIGHT, rate.toDouble())) continue
-                    val bitrate = video.bitrateRange.clamp(rate * if (hevc) 200_000 else 300_000)
-                    // Some vendors reject the optional zero-delay hint even for real-time encoders.
-                    for (tuned in listOf(true, false)) {
+                        profile.width % video.widthAlignment != 0 ||
+                        profile.height % video.heightAlignment != 0 ||
+                        !video.areSizeAndRateSupported(profile.width, profile.height, rate.toDouble())
+                    ) continue
+                    val targetBps = video.bitrateRange.clamp(
+                        DeskTuning.targetBitrate(profile.width, profile.height, rate, hevc, quality)
+                    )
+                    val profileLevel = selectProfileLevel(caps, hevc)
+                    val vbrSupported = caps.encoderCapabilities?.isBitrateModeSupported(
+                        MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR
+                    ) == true
+                    val qpBoundsSupported = Build.VERSION.SDK_INT >= 31 &&
+                        caps.isFeatureSupported(MediaCodecInfo.CodecCapabilities.FEATURE_QpBounds)
+                    // Try full quality tuning first, then drop optional color-range/QP/latency keys, then base format.
+                    for (tier in listOf(2, 1, 0)) {
                         check(!closed)
                         var keep = false
+                        var usedFullRange = false
                         try {
-                            val format = MediaFormat.createVideoFormat(type, WIDTH, HEIGHT).apply {
+                            val format = MediaFormat.createVideoFormat(type, profile.width, profile.height).apply {
                                 setInteger(MediaFormat.KEY_COLOR_FORMAT, MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface)
-                                setInteger(MediaFormat.KEY_BIT_RATE, bitrate)
+                                setInteger(MediaFormat.KEY_BIT_RATE, targetBps)
                                 setInteger(MediaFormat.KEY_FRAME_RATE, rate)
-                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+                                setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 5)
                                 if (Build.VERSION.SDK_INT >= 29) {
                                     setInteger(MediaFormat.KEY_MAX_B_FRAMES, 0)
                                     setFloat(MediaFormat.KEY_MAX_FPS_TO_ENCODER, rate.toFloat())
                                 }
-                                if (tuned) {
+                                if (tier >= 1) {
                                     setInteger(MediaFormat.KEY_PRIORITY, 0)
+                                    setInteger(MediaFormat.KEY_OPERATING_RATE, rate)
+                                    setLong(MediaFormat.KEY_REPEAT_PREVIOUS_FRAME_AFTER, 150_000L)
+                                    setInteger(MediaFormat.KEY_COLOR_STANDARD, MediaFormat.COLOR_STANDARD_BT709)
+                                    setInteger(MediaFormat.KEY_COLOR_TRANSFER, MediaFormat.COLOR_TRANSFER_SDR_VIDEO)
+                                    if (vbrSupported) {
+                                        setInteger(MediaFormat.KEY_BITRATE_MODE, MediaCodecInfo.EncoderCapabilities.BITRATE_MODE_VBR)
+                                    }
+                                    if (profileLevel != null) {
+                                        setInteger(MediaFormat.KEY_PROFILE, profileLevel.first)
+                                        setInteger(MediaFormat.KEY_LEVEL, profileLevel.second)
+                                    }
+                                }
+                                if (tier >= 2) {
                                     setInteger(MediaFormat.KEY_LATENCY, 0)
+                                    setInteger(MediaFormat.KEY_COLOR_RANGE, MediaFormat.COLOR_RANGE_FULL)
+                                    usedFullRange = true
+                                    if (qpBoundsSupported) {
+                                        setInteger(MediaFormat.KEY_VIDEO_QP_MIN, 8)
+                                        setInteger(MediaFormat.KEY_VIDEO_QP_I_MIN, 8)
+                                        setInteger(MediaFormat.KEY_VIDEO_QP_P_MIN, 8)
+                                        setInteger(MediaFormat.KEY_VIDEO_QP_MAX, quality.qpMaxP)
+                                        setInteger(MediaFormat.KEY_VIDEO_QP_I_MAX, quality.qpMaxI)
+                                        setInteger(MediaFormat.KEY_VIDEO_QP_P_MAX, quality.qpMaxP)
+                                    }
                                 }
                             }
                             val encoder = MediaCodec.createByCodecName(info.name)
@@ -79,15 +133,24 @@ class DisplayEncoder(context: Context) : Closeable {
                             val input = encoder.createInputSurface()
                             surface = input
                             encoder.start()
-                            val vd = createDisplay(input, rate)
+                            val vd = createDisplay(input, profile.width, profile.height, profile.dpi, rate)
                             virtual = vd
                             val display = vd.display
                             check(display.isValid)
                             // Older platforms choose a system rate; do not advertise 120 on a 60 Hz VD.
-                            if (rate > 60 && display.refreshRate < rate - 1f) continue@rates
+                            if (rate > 60 && display.refreshRate < rate - 1f) {
+                                systemRateCap = minOf(systemRateCap, display.refreshRate.toInt() + 1)
+                                continue@attempts
+                            }
                             check(!closed)
+                            width = profile.width
+                            height = profile.height
+                            dpi = profile.dpi
                             mime = type
                             fps = rate
+                            fullRange = usedFullRange
+                            bitrate = targetBps
+                            activeBitrateRange = video.bitrateRange
                             keep = true
                             return@synchronized display
                         } catch (e: Exception) {
@@ -99,7 +162,30 @@ class DisplayEncoder(context: Context) : Closeable {
                 }
             }
         }
-        throw IllegalStateException("No compatible 1920x1200 hardware encoder / virtual display", failure)
+        throw IllegalStateException("No compatible hardware encoder / virtual display", failure)
+    }
+
+    fun setBitrate(bps: Int): Int = synchronized(lock) {
+        val encoder = codec ?: return@synchronized bitrate
+        if (closed) return@synchronized bitrate
+        val clamped = activeBitrateRange?.clamp(bps) ?: bps
+        if (clamped == bitrate) return@synchronized bitrate
+        runCatching {
+            val params = Bundle().apply { putInt(MediaCodec.PARAMETER_KEY_VIDEO_BITRATE, clamped) }
+            encoder.setParameters(params)
+            bitrate = clamped
+        }
+        bitrate
+    }
+
+    private fun selectProfileLevel(caps: MediaCodecInfo.CodecCapabilities, hevc: Boolean): Pair<Int, Int>? {
+        val levels = caps.profileLevels ?: return null
+        val targetProfile = if (hevc) {
+            MediaCodecInfo.CodecProfileLevel.HEVCProfileMain
+        } else {
+            MediaCodecInfo.CodecProfileLevel.AVCProfileHigh
+        }
+        return levels.filter { it.profile == targetProfile }.maxByOrNull { it.level }?.let { it.profile to it.level }
     }
 
     private fun hardware(info: MediaCodecInfo): Boolean {
@@ -111,16 +197,16 @@ class DisplayEncoder(context: Context) : Closeable {
                 "omx.rk.", "omx.amlogic.", "omx.sprd.", "c2.qti.").any { name.startsWith(it) }
     }
 
-    private fun createDisplay(input: Surface, rate: Int): VirtualDisplay {
+    private fun createDisplay(input: Surface, w: Int, h: Int, densityDpi: Int, rate: Int): VirtualDisplay {
         val name = "PadLink-${UUID.randomUUID()}"
         // OWN_CONTENT_ONLY explicitly overrides PUBLIC's default auto-mirror behavior.
         val flags = DisplayManager.VIRTUAL_DISPLAY_FLAG_PUBLIC or DisplayManager.VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY
         return checkNotNull(if (Build.VERSION.SDK_INT >= 35) {
-            val config = VirtualDisplayConfig.Builder(name, WIDTH, HEIGHT, DPI)
+            val config = VirtualDisplayConfig.Builder(name, w, h, densityDpi)
                 .setFlags(flags).setSurface(input).setRequestedRefreshRate(rate.toFloat()).build()
             manager.createVirtualDisplay(config)
         } else {
-            manager.createVirtualDisplay(name, WIDTH, HEIGHT, DPI, input, flags)
+            manager.createVirtualDisplay(name, w, h, densityDpi, input, flags)
         })
     }
 
@@ -216,11 +302,6 @@ class DisplayEncoder(context: Context) : Closeable {
         codec = null
         runCatching { surface?.release() }
         surface = null
-    }
-
-    private companion object {
-        const val WIDTH = 1920
-        const val HEIGHT = 1200
-        const val DPI = 240
+        activeBitrateRange = null
     }
 }

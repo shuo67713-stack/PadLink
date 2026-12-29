@@ -2,6 +2,8 @@ package com.padlink.app.extend
 
 import android.app.*
 import android.content.Intent
+import android.media.MediaCodec
+import android.media.MediaFormat
 import android.os.*
 import android.view.Display
 import com.padlink.app.host.HostSessionService
@@ -28,7 +30,7 @@ class DeskService : Service() {
     private val screenOff = object : android.content.BroadcastReceiver() {
         override fun onReceive(context: android.content.Context, intent: Intent) { stopSelf() }
     }
-    private val cursorPending = AtomicReference<Pair<Float,Float>?>()
+    private val cursorPending = AtomicReference<Pair<Float, Float>?>()
     private val scheduled = AtomicBoolean()
     @Volatile private var socket: SSLSocket? = null
     @Volatile private var done = false
@@ -44,12 +46,17 @@ class DeskService : Service() {
         message = text
         changed?.invoke()
     }
+    private fun buildFormat(screen: Display): String {
+        val color = if (encoder.fullRange) " · 全色域" else ""
+        val mbps = (encoder.bitrate + 500_000) / 1_000_000
+        return "${encoder.width}×${encoder.height} · ${encoder.dpi}dpi · ${encoder.mime.substringAfter('/').uppercase()}$color · ${mbps}Mbps · 目标 ${encoder.fps} Hz · 系统报告 ${screen.refreshRate.toInt()} Hz"
+    }
     override fun onBind(intent: Intent?) = null
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "stop") { stopSelf(); return START_NOT_STICKY }
         if (current != null) return START_NOT_STICKY
         val manager = getSystemService(NotificationManager::class.java)
-        manager.createNotificationChannel(NotificationChannel(CHANNEL,"无线扩展屏",NotificationManager.IMPORTANCE_LOW))
+        manager.createNotificationChannel(NotificationChannel(CHANNEL, "无线扩展屏", NotificationManager.IMPORTANCE_LOW))
         val open = PendingIntent.getActivity(this, 0, Intent(this, DeskActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
         val stop = PendingIntent.getService(this, 1, Intent(this, DeskService::class.java).setAction("stop"), PendingIntent.FLAG_IMMUTABLE)
         startForeground(1003, Notification.Builder(this, CHANNEL).setSmallIcon(android.R.drawable.ic_menu_view)
@@ -57,8 +64,9 @@ class DeskService : Service() {
             .addAction(Notification.Action.Builder(null as android.graphics.drawable.Icon?, "停止扩展", stop).build()).setOngoing(true).build())
         val invite = DeskInvite.parse(intent?.getStringExtra("invite").orEmpty())
         if (invite == null || HostSessionService.isRunning || ReceiverService.isRunning) { stopSelf(); return START_NOT_STICKY }
-        val cap = DeskWire.rate(intent?.getIntExtra("fps",120) ?: 120)
-        val hevcEnabled = intent?.getBooleanExtra("hevc",true) ?: true
+        val cap = DeskWire.rate(intent?.getIntExtra("fps", 120) ?: 120)
+        val hevcEnabled = intent?.getBooleanExtra("hevc", true) ?: true
+        val quality = DeskQuality.fromId(intent?.getIntExtra("quality", DeskQuality.SHARP.id) ?: DeskQuality.SHARP.id)
         current = this
         registerReceiver(screenOff, android.content.IntentFilter(Intent.ACTION_SCREEN_OFF))
         status("正在连接并探测编码器…")
@@ -66,12 +74,19 @@ class DeskService : Service() {
             try {
                 val link = DeskTls.connect(invite) { socket = it; check(!done) }
                 val source = DataInputStream(link.inputStream)
-                require(source.readInt() == DeskWire.MAGIC)
-                val avc = minOf(cap, DeskWire.readRate(source))
-                val hevc = minOf(cap, DeskWire.readRate(source))
-                val screen = encoder.start(hevc, hevcEnabled, avc)
-                val out = DataOutputStream(BufferedOutputStream(link.outputStream, 32768))
-                out.writeInt(DeskWire.MAGIC); out.writeBoolean(encoder.mime == "video/hevc"); out.writeByte(encoder.fps); out.flush()
+                val offers = DeskWire.readOffer(source)
+                val screen = encoder.start(offers, cap, hevcEnabled, quality)
+                val out = DataOutputStream(BufferedOutputStream(link.outputStream, 131072))
+                DeskWire.writeChoice(
+                    out,
+                    DeskChoice(
+                        encoder.width,
+                        encoder.height,
+                        encoder.fps,
+                        encoder.mime == MediaFormat.MIMETYPE_VIDEO_HEVC,
+                        encoder.fullRange
+                    )
+                )
                 link.soTimeout = 12000
                 cursorIo.scheduleWithFixedDelay({
                     try { synchronized(out) { out.writeInt(DeskWire.PING); out.flush() } }
@@ -84,17 +99,34 @@ class DeskService : Service() {
                 main.post {
                     if (done || current !== this) return@post
                     display = screen
-                    format = "1920×1200 · ${encoder.mime.substringAfter('/').uppercase()} · 目标 ${encoder.fps} Hz · 系统报告 ${screen.refreshRate.toInt()} Hz"
+                    format = buildFormat(screen)
                     val controls = DisplayInput(this, screen, ::status)
                     input = controls
-                    controls.onCursor = { x,y -> sendCursor(out,x,y) }
+                    controls.onCursor = { x, y -> sendCursor(out, x, y) }
                     capture = DeskCapture(this, controls, HostSessionService.crossingEdge == PadLinkProtocol.EDGE_LEFT,
-                        { sendCursor(out,-1f,-1f) }, ::status)
+                        { sendCursor(out, -1f, -1f) }, ::status)
                     status("已连接 · 选择应用在第二屏打开")
                     controls.connect()
                     capture?.show()
                 }
-                encoder.drain { data, pts, flags -> synchronized(out) { DeskWire.video(out, data, pts, flags) } }
+                val bitrateCtl = BitrateController(encoder.bitrate)
+                encoder.drain { data, pts, frameFlags ->
+                    val t0 = SystemClock.elapsedRealtime()
+                    synchronized(out) { DeskWire.video(out, data, pts, frameFlags) }
+                    if ((frameFlags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
+                        val now = SystemClock.elapsedRealtime()
+                        val nextBps = bitrateCtl.onFrameSent(now - t0, now)
+                        if (nextBps != null) {
+                            encoder.setBitrate(nextBps)
+                            main.post {
+                                if (!done && current === this) {
+                                    format = buildFormat(screen)
+                                    changed?.invoke()
+                                }
+                            }
+                        }
+                    }
+                }
             } catch (e: Exception) { terminate(e.message ?: "扩展屏不可用") }
             finally { runCatching { socket?.close() }; encoder.close(); terminate("扩展已结束") }
         }
@@ -110,7 +142,7 @@ class DeskService : Service() {
                     val p = cursorPending.getAndSet(null)
                     if (p != null) synchronized(out) { DeskWire.cursor(out, p.first, p.second) }
                     scheduled.set(false)
-                } while (!done && cursorPending.get() != null && scheduled.compareAndSet(false,true))
+                } while (!done && cursorPending.get() != null && scheduled.compareAndSet(false, true))
             } catch (_: IOException) { terminate("扩展屏已断开") }
         }
     }
