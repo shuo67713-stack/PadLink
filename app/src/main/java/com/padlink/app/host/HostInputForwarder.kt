@@ -1,6 +1,7 @@
 package com.padlink.app.host
 
 import android.content.Context
+import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import com.padlink.app.protocol.HidKeyboardState
@@ -122,16 +123,20 @@ class HostInputForwarder(
             MotionEvent.ACTION_BUTTON_RELEASE,
             MotionEvent.ACTION_DOWN,
             MotionEvent.ACTION_UP -> {
+                val usePrimaryAxes = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+                    event.isFromSource(InputDevice.SOURCE_TRACKBALL)
+                val axisX = if (usePrimaryAxes) MotionEvent.AXIS_X else MotionEvent.AXIS_RELATIVE_X
+                val axisY = if (usePrimaryAxes) MotionEvent.AXIS_Y else MotionEvent.AXIS_RELATIVE_Y
                 var dx = 0f
                 var dy = 0f
                 if (event.pointerCount > 0) {
                     val historySize = event.historySize
                     for (i in 0 until historySize) {
-                        dx += event.getHistoricalAxisValue(MotionEvent.AXIS_X, i)
-                        dy += event.getHistoricalAxisValue(MotionEvent.AXIS_Y, i)
+                        dx += event.getHistoricalAxisValue(axisX, i)
+                        dy += event.getHistoricalAxisValue(axisY, i)
                     }
-                    dx += event.getAxisValue(MotionEvent.AXIS_X)
-                    dy += event.getAxisValue(MotionEvent.AXIS_Y)
+                    dx += event.getAxisValue(axisX)
+                    dy += event.getAxisValue(axisY)
                 }
                 val isCompanionButtonEvent =
                     event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||

@@ -61,8 +61,8 @@ class HostSessionService : Service() {
 
         private const val CHANNEL_ID = "padlink_host"
         private const val NOTIF_ID = 1002
-        private const val EDGE_DWELL_MS = 8L
-        private const val RETURN_COOLDOWN_MS = 200L
+        private const val EDGE_DWELL_MS = 4L
+        private const val RETURN_COOLDOWN_MS = 180L
         private const val PENDING_CLIP_TTL_MS = 3500L
         private const val SOCKET_SO_TIMEOUT_MS = 6500
         private const val SOCKET_LOW_LATENCY_TOS = 0xB8 // DSCP EF (WMM AC_VO / low-delay interactive)

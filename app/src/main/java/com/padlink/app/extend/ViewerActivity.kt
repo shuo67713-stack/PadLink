@@ -8,6 +8,7 @@ import android.graphics.Paint
 import android.graphics.Path
 import android.os.Build
 import android.os.Bundle
+import android.os.Process
 import android.os.SystemClock
 import android.util.TypedValue
 import android.view.*
@@ -17,6 +18,8 @@ import com.padlink.app.net.QrPairing
 import java.io.*
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import javax.net.ssl.SSLServerSocket
 import javax.net.ssl.SSLSocket
 import kotlin.concurrent.thread
@@ -32,7 +35,22 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
     @Volatile private var stopped = false
     @Volatile private var connected = false
     @Volatile private var server: SSLServerSocket? = null
-    @Volatile private var client: SSLSocket? = null
+    @Volatile private var videoClient: SSLSocket? = null
+    @Volatile private var cursorClient: SSLSocket? = null
+    private val pendingCursor = AtomicReference<Pair<Float, Float>?>()
+    private val cursorFrameQueued = AtomicBoolean()
+    private val applyCursor = Runnable {
+        cursorFrameQueued.set(false)
+        if (stopped) return@Runnable
+        val pos = pendingCursor.getAndSet(null) ?: return@Runnable
+        if (pos.first < 0f) {
+            cursor.visibility = View.GONE
+        } else {
+            cursor.visibility = View.VISIBLE
+            cursor.translationX = pos.first * (canvas.width - 1).coerceAtLeast(0)
+            cursor.translationY = pos.second * (canvas.height - 1).coerceAtLeast(0)
+        }
+    }
     private var started = false
     private var streamW = 1920
     private var streamH = 1200
@@ -220,16 +238,43 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
                         qr.postDelayed(expire, 120000)
                     }
                 }
-                val socket = listener.accept() as SSLSocket
-                client = socket
+                var videoSock: SSLSocket? = null
+                var cursorSock: SSLSocket? = null
+                var videoInput: DataInputStream? = null
+                var cursorInput: DataInputStream? = null
+                repeat(2) { idx ->
+                    if (idx == 1) listener.soTimeout = 6000
+                    val socket = listener.accept() as SSLSocket
+                    if (stopped) { runCatching { socket.close() }; return@thread }
+                    socket.soTimeout = 6000
+                    socket.tcpNoDelay = true
+                    socket.startHandshake()
+                    val bufSize = if (idx == 0) 131072 else 1024
+                    val stream = DataInputStream(BufferedInputStream(socket.inputStream, bufSize))
+                    val token = ByteArray(32).also { stream.readFully(it) }
+                    require(MessageDigest.isEqual(token, invite.token)) { "配对失败" }
+                    val channel = stream.readByte()
+                    when (channel) {
+                        DeskWire.CHANNEL_VIDEO -> {
+                            require(videoSock == null) { "视频通道重复" }
+                            videoSock = socket
+                            videoInput = stream
+                            videoClient = socket
+                        }
+                        DeskWire.CHANNEL_CURSOR -> {
+                            require(cursorSock == null) { "光标通道重复" }
+                            cursorSock = socket
+                            cursorInput = stream
+                            cursorClient = socket
+                        }
+                        else -> throw IllegalArgumentException("两端版本不一致，请更新两台平板到同一版本")
+                    }
+                }
                 listener.close()
-                if (stopped) return@thread
-                socket.soTimeout = 6000
-                socket.tcpNoDelay = true
-                socket.startHandshake()
-                val input = DataInputStream(BufferedInputStream(socket.inputStream, 131072))
-                val token = ByteArray(32).also { input.readFully(it) }
-                require(MessageDigest.isEqual(token, invite.token)) { "配对失败" }
+                val socket = checkNotNull(videoSock)
+                val input = checkNotNull(videoInput)
+                val cSocket = checkNotNull(cursorSock)
+                val cInput = checkNotNull(cursorInput)
                 runOnUiThread { qr.removeCallbacks(expire); qr.visibility = View.GONE; status.text = "协商扩展屏参数…" }
                 DeskWire.writeOffer(DataOutputStream(socket.outputStream), offers)
                 socket.soTimeout = 20000
@@ -240,6 +285,23 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
                 }
                 // Static desktops can legitimately produce no video for minutes.
                 socket.soTimeout = 12000
+                cSocket.soTimeout = 12000
+                val postCursor: (Float, Float) -> Unit = { x, y ->
+                    pendingCursor.set(x to y)
+                    if (cursorFrameQueued.compareAndSet(false, true)) {
+                        canvas.postOnAnimation(applyCursor)
+                    }
+                }
+                thread(name = "DeskCursorRx", priority = Thread.MAX_PRIORITY) {
+                    runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
+                    try {
+                        while (!stopped) {
+                            DeskWire.readCursorOrPing(cInput, postCursor)
+                        }
+                    } catch (_: Exception) {
+                        if (!stopped) stopLink()
+                    }
+                }
                 val mime = if (choice.hevc) "video/hevc" else "video/avc"
                 val colorTag = if (choice.fullRange) " · 全色域" else ""
                 runOnUiThread {
@@ -260,23 +322,12 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
                     var lastTime = SystemClock.elapsedRealtime()
                     var lastFrames = 0L
                     var rxBytes = 0L
-                    val move: (Float, Float) -> Unit = { x, y ->
-                        runOnUiThread {
-                            if (x < 0f) {
-                                cursor.visibility = View.GONE
-                            } else {
-                                cursor.visibility = View.VISIBLE
-                                cursor.translationX = x * (canvas.width - 1).coerceAtLeast(0)
-                                cursor.translationY = y * (canvas.height - 1).coerceAtLeast(0)
-                            }
-                        }
-                    }
                     val feed: (ByteArray, Long, Int) -> Unit = { data, pts, flags ->
                         rxBytes += data.size
                         decoder.feed(data, pts, flags)
                     }
                     while (!stopped) {
-                        DeskWire.receive(input, feed, move)
+                        DeskWire.receive(input, feed, postCursor)
                         val now = SystemClock.elapsedRealtime()
                         val elapsed = now - lastTime
                         if (elapsed >= 1000) {
@@ -320,9 +371,14 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
 
     private fun stopLink() {
         stopped = true
-        val s = client
+        val v = videoClient
+        val c = cursorClient
         val listener = server
-        thread(name = "DeskViewerClose") { runCatching { s?.close() }; runCatching { listener?.close() } }
+        thread(name = "DeskViewerClose") {
+            runCatching { v?.close() }
+            runCatching { c?.close() }
+            runCatching { listener?.close() }
+        }
     }
 
     override fun surfaceChanged(holder: SurfaceHolder, format: Int, width: Int, height: Int) = Unit
@@ -330,12 +386,13 @@ class ViewerActivity : Activity(), SurfaceHolder.Callback {
     override fun onStop() {
         hud.removeCallbacks(hideHud)
         qr.removeCallbacks(expire)
+        canvas.removeCallbacks(applyCursor)
         stopLink()
         super.onStop()
         finish()
     }
 
     private companion object {
-        const val HUD_AUTO_HIDE_MS = 4000L
+        const val HUD_AUTO_HIDE_MS = 2500L
     }
 }

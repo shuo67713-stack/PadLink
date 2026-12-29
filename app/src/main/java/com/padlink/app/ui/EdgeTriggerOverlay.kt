@@ -30,12 +30,14 @@ data class EdgeStripBounds(
 class EdgeTriggerOverlay(
     private val context: Context,
     private val stripWidthDp: Float = DEFAULT_HOST_STRIP_WIDTH_DP,
+    private val cornerDeadzoneDp: Float = DEFAULT_HOST_CORNER_DEADZONE_DP,
     private val onHoverStateChanged: (inEdge: Boolean, yRatio: Float) -> Unit
 ) {
     companion object {
         const val DEFAULT_HOST_STRIP_WIDTH_DP = 3f
         const val DEFAULT_RECEIVER_RETURN_STRIP_WIDTH_DP = 5f
-        private const val CORNER_DEADZONE_DP = 72f
+        const val DEFAULT_HOST_CORNER_DEADZONE_DP = 24f
+        const val DEFAULT_RECEIVER_CORNER_DEADZONE_DP = 12f
 
         fun computeStripWidthPx(stripWidthDp: Float, density: Float): Int {
             val safeDp = stripWidthDp.coerceIn(2f, 16f)
@@ -220,7 +222,7 @@ class EdgeTriggerOverlay(
     private fun buildLayoutParams(edge: Byte): WindowManager.LayoutParams {
         val density = context.resources.displayMetrics.density
         val widthPx = computeStripWidthPx(stripWidthDp, density)
-        val deadzonePx = (CORNER_DEADZONE_DP * density).toInt()
+        val deadzonePx = (cornerDeadzoneDp.coerceAtLeast(0f) * density).toInt()
         val (_, screenH) = getScreenSize(context)
         currentScreenHeight = screenH
         currentBounds = computeStripBounds(screenH, deadzonePx)
@@ -243,6 +245,10 @@ class EdgeTriggerOverlay(
         ).apply {
             gravity = Gravity.TOP or if (edge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
             y = currentBounds.topY
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                layoutInDisplayCutoutMode =
+                    WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            }
         }
     }
 }

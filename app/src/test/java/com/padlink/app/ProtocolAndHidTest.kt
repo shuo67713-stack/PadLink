@@ -1025,5 +1025,25 @@ class ProtocolAndHidTest {
         assertEquals(15, recvPx)
         assertTrue(recvPx > hostPx)
         assertEquals(6, EdgeTriggerOverlay.computeStripWidthPx(1f, density = 1f))
+        assertTrue(EdgeTriggerOverlay.DEFAULT_HOST_CORNER_DEADZONE_DP < 40f)
+        assertTrue(EdgeTriggerOverlay.DEFAULT_RECEIVER_CORNER_DEADZONE_DP < EdgeTriggerOverlay.DEFAULT_HOST_CORNER_DEADZONE_DP)
+    }
+
+    @Test
+    fun noBlueEdgeLineInCaptureOverlaysAndActivities() {
+        fun locate(rel: String): File {
+            return listOf(File(rel), File("app/$rel")).first { it.exists() }
+        }
+        val files = listOf(
+            "src/main/java/com/padlink/app/host/HostCaptureOverlay.kt",
+            "src/main/java/com/padlink/app/host/HostControlActivity.kt",
+            "src/main/java/com/padlink/app/extend/DeskCapture.kt",
+            "src/main/java/com/padlink/app/extend/DeskCaptureActivity.kt"
+        )
+        for (rel in files) {
+            val src = locate(rel).readText()
+            assertFalse("$rel must not contain blue line color", src.contains("#AA4D9EFF"))
+            assertFalse("$rel must not contain edgeGlow", src.contains("edgeGlow"))
+        }
     }
 }

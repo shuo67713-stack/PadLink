@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v3.0.0 双平板协同"
+            text = "PadLink v3.1.0 双平板协同"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
@@ -443,6 +443,7 @@ class MainActivity : AppCompatActivity() {
                 putExtra(HostSessionService.EXTRA_EDGE, next)
             })
         }
+        com.padlink.app.extend.DeskService.current?.setCrossingEdge(next)
     }
 
     private fun refreshEdgeButtonText() {

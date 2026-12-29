@@ -28,11 +28,17 @@ internal object DeskTls {
         val km = KeyManagerFactory.getInstance(KeyManagerFactory.getDefaultAlgorithm()).apply { init(keys, null) }
         val tls = SSLContext.getInstance("TLS").apply { init(km.keyManagers, null, null) }
         val token = ByteArray(32).also { SecureRandom().nextBytes(it) }
-        val server = tls.serverSocketFactory.createServerSocket(0, 2) as SSLServerSocket
+        val server = tls.serverSocketFactory.createServerSocket(0, 4) as SSLServerSocket
         return server to DeskInvite(ips.take(8), server.localPort, pin, token)
     }
 
-    fun connect(invite: DeskInvite, track: (SSLSocket) -> Unit): SSLSocket {
+    fun connect(
+        invite: DeskInvite,
+        channel: Byte,
+        trafficClass: Int,
+        preferredIp: String? = null,
+        track: (SSLSocket) -> Unit
+    ): SSLSocket {
         val trust = object : X509TrustManager {
             override fun getAcceptedIssuers() = emptyArray<X509Certificate>()
             override fun checkClientTrusted(chain: Array<X509Certificate>, auth: String) { throw CertificateException() }
@@ -41,15 +47,22 @@ internal object DeskTls {
             }
         }
         val tls = SSLContext.getInstance("TLS").apply { init(null, arrayOf(trust), null) }
-        for (ip in invite.ips) {
+        val targets = if (!preferredIp.isNullOrBlank()) {
+            (listOf(preferredIp) + invite.ips).distinct()
+        } else {
+            invite.ips
+        }
+        for (ip in targets) {
             val socket = tls.socketFactory.createSocket() as SSLSocket
             try {
                 track(socket)
                 socket.tcpNoDelay = true
+                runCatching { socket.trafficClass = trafficClass }
                 socket.soTimeout = 5000
                 socket.connect(InetSocketAddress(ip, invite.port), 2200)
                 socket.startHandshake()
                 socket.outputStream.write(invite.token)
+                socket.outputStream.write(channel.toInt())
                 socket.outputStream.flush()
                 return socket
             } catch (e: java.io.IOException) { runCatching { socket.close() } }

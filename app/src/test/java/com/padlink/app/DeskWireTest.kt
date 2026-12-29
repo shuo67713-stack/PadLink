@@ -3,10 +3,12 @@ package com.padlink.app
 import com.padlink.app.extend.BitrateController
 import com.padlink.app.extend.DeskChoice
 import com.padlink.app.extend.DeskInvite
+import com.padlink.app.extend.DeskPointerController
 import com.padlink.app.extend.DeskProfile
 import com.padlink.app.extend.DeskQuality
 import com.padlink.app.extend.DeskTuning
 import com.padlink.app.extend.DeskWire
+import com.padlink.app.protocol.PointerMotionProcessor
 import java.io.*
 import org.junit.Assert.*
 import org.junit.Test
@@ -100,15 +102,17 @@ class DeskWireTest {
             assertEquals(choice, DeskWire.readChoice(DataInputStream(choiceBytes.toByteArray().inputStream())))
         }
 
-        // Old PLD1 magic must be rejected.
-        val oldMagic = ByteArrayOutputStream().also {
-            DataOutputStream(it).apply { writeInt(0x504c4431); writeByte(1) }
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            DeskWire.readOffer(DataInputStream(oldMagic.toByteArray().inputStream()))
-        }
-        assertThrows(IllegalArgumentException::class.java) {
-            DeskWire.readChoice(DataInputStream(oldMagic.toByteArray().inputStream()))
+        // Old PLD1 and PLD2 magics must be rejected.
+        for (old in listOf(0x504c4431, 0x504c4432)) {
+            val oldMagic = ByteArrayOutputStream().also {
+                DataOutputStream(it).apply { writeInt(old); writeByte(1) }
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                DeskWire.readOffer(DataInputStream(oldMagic.toByteArray().inputStream()))
+            }
+            assertThrows(IllegalArgumentException::class.java) {
+                DeskWire.readChoice(DataInputStream(oldMagic.toByteArray().inputStream()))
+            }
         }
 
         // Odd / out-of-range dimensions and zero-rate profiles must be rejected.
@@ -209,5 +213,141 @@ class DeskWireTest {
             ctl.onFrameSent(2, t)
         }
         assertEquals(50_000_000, ctl.currentBps)
+    }
+
+    @Test fun dedicatedCursorChannelRoundTripAndValidation() {
+        val bytes = ByteArrayOutputStream()
+        val out = DataOutputStream(bytes)
+        out.writeInt(DeskWire.PING)
+        DeskWire.cursor(out, 0.25f, 0.75f)
+        DeskWire.cursor(out, -1f, -1f)
+        val input = DataInputStream(bytes.toByteArray().inputStream())
+        val got = mutableListOf<Pair<Float, Float>>()
+        repeat(3) { DeskWire.readCursorOrPing(input) { x, y -> got += x to y } }
+        assertEquals(listOf(0.25f to 0.75f, -1f to -1f), got)
+
+        val badPacket = ByteArrayOutputStream().also {
+            DataOutputStream(it).apply { writeInt(16); writeLong(0L) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DeskWire.readCursorOrPing(DataInputStream(badPacket.toByteArray().inputStream())) { _, _ -> fail() }
+        }
+
+        val badCoord = ByteArrayOutputStream().also {
+            DataOutputStream(it).apply { writeInt(DeskWire.CURSOR); writeFloat(1.5f); writeFloat(0.2f) }
+        }
+        assertThrows(IllegalArgumentException::class.java) {
+            DeskWire.readCursorOrPing(DataInputStream(badCoord.toByteArray().inputStream())) { _, _ -> fail() }
+        }
+    }
+
+    @Test fun deskPointerControllerSmoothnessAntiBounceDragAndTouchpad() {
+        val ctl = DeskPointerController()
+        // Leave host via RIGHT edge -> enter virtual display LEFT edge with inset.
+        val (nx0, ny0) = ctl.enter(
+            left = false,
+            yRatio = 0.5f,
+            width = 2240,
+            height = 1584,
+            pixelPerCount = 2.0f,
+            sensitivity = 1.5f,
+            naturalScroll = false,
+            nowMs = 1000L
+        )
+        assertTrue(nx0 > 0f && nx0 < 0.02f)
+        assertEquals(0.5f, ny0, 0.01f)
+
+        // Immediate jitter back left during 120ms anti-bounce guard must NOT return.
+        val bounce = ctl.onRelativeMove(rawDx = -40f, rawDy = 0f, buttons = 0, nowMs = 1050L)
+        assertNotNull(bounce)
+        assertFalse(bounce!!.returned)
+        assertEquals(0f, bounce.nx, 0.0001f)
+
+        // DPI + sensitivity scaling (2.0 * 1.5 = 3.0x): moving +100 counts -> ~+300px.
+        val moveIn = ctl.onRelativeMove(rawDx = 100f, rawDy = 20f, buttons = 0, nowMs = 1060L)
+        assertNotNull(moveIn)
+        assertFalse(moveIn!!.returned)
+        assertTrue(moveIn.cursorMoved)
+        assertTrue(moveIn.nx > 0.12f)
+
+        // Dragging past left edge (button held) must clamp, NEVER return.
+        val dragBack = ctl.onRelativeMove(rawDx = -500f, rawDy = 0f, buttons = 1, nowMs = 1200L)
+        assertNotNull(dragBack)
+        assertFalse(dragBack!!.returned)
+        assertEquals(0f, dragBack.nx, 0.0001f)
+
+        // Release and push deliberately past threshold -> returns cleanly.
+        assertNotNull(ctl.onButtonsOnly(0))
+        val returned = ctl.onRelativeMove(rawDx = -20f, rawDy = 0f, buttons = 0, nowMs = 1220L)
+        assertNotNull(returned)
+        assertTrue(returned!!.returned)
+        assertFalse(ctl.isActive)
+
+        // Symmetric LEFT exit -> enter RIGHT edge, unlock early after moving inside, and touchpad 2-finger scroll.
+        val (rx0, _) = ctl.enter(
+            left = true,
+            yRatio = 0.25f,
+            width = 2240,
+            height = 1584,
+            pixelPerCount = 1.5f,
+            sensitivity = 1.0f,
+            naturalScroll = false,
+            nowMs = 2000L
+        )
+        assertTrue(rx0 < 1f && rx0 > 0.98f)
+        // Touchpad landing must not jump.
+        assertNull(ctl.onTouchpadSingleDown(0, 1200f, 600f, 0))
+        val tpMove = ctl.onTouchpadSingleMove(0, 1140f, 610f, PointerMotionProcessor.computeTouchpadScale(2400f), 0, 2020L)
+        assertNotNull(tpMove)
+        assertFalse(tpMove!!.returned)
+        assertTrue(tpMove.nx < rx0)
+        // Two-finger scroll works without cursor jump.
+        assertNull(ctl.onTouchpadTwoFingerMove(600f, 500f, 0.05f, 0))
+        val tpScroll = ctl.onTouchpadTwoFingerMove(600f, 460f, 0.05f, 0)
+        assertNotNull(tpScroll)
+        assertEquals(-2f, tpScroll!!.vScroll, 0.001f)
+        // Deliberate push right crosses back even before 120ms guard once cursor left entry zone.
+        val returnRight = ctl.onRelativeMove(rawDx = 120f, rawDy = 0f, buttons = 0, nowMs = 2040L)
+        assertNotNull(returnRight)
+        assertTrue(returnRight!!.returned)
+    }
+
+    @Test fun deskCaptureActivityIsTaskIsolated() {
+        val manifestFile = listOf(
+            File("src/main/AndroidManifest.xml"),
+            File("app/src/main/AndroidManifest.xml")
+        ).firstOrNull { it.exists() }
+        assertNotNull(manifestFile)
+        val xml = manifestFile!!.readText()
+        val block = Regex("<activity[^>]*android:name=\"\\.extend\\.DeskCaptureActivity\"[^>]*/>", setOf(RegexOption.DOT_MATCHES_ALL))
+            .find(xml)?.value
+        assertNotNull("DeskCaptureActivity declaration must exist in AndroidManifest.xml", block)
+        assertTrue(block!!.contains("android:launchMode=\"singleInstance\""))
+        assertTrue(block.contains("android:taskAffinity=\"\""))
+        assertTrue(block.contains("android:excludeFromRecents=\"true\""))
+        assertTrue(block.contains("android:autoRemoveFromRecents=\"true\""))
+        assertTrue(block.contains("android:theme=\"@style/Theme.PadLink.Transparent\""))
+    }
+
+    @Test fun captureActivitiesHandleSingleInstanceReentryAndPeriodicRetry() {
+        fun locate(rel: String): File = listOf(File(rel), File("app/$rel")).first { it.exists() }
+        val deskActivity = locate("src/main/java/com/padlink/app/extend/DeskCaptureActivity.kt").readText()
+        assertTrue(
+            "DeskCaptureActivity must override onNewIntent for singleInstance re-entry",
+            deskActivity.contains("override fun onNewIntent(")
+        )
+        val retryFiles = listOf(
+            "src/main/java/com/padlink/app/extend/DeskCapture.kt",
+            "src/main/java/com/padlink/app/extend/DeskCaptureActivity.kt",
+            "src/main/java/com/padlink/app/host/HostCaptureOverlay.kt",
+            "src/main/java/com/padlink/app/host/HostControlActivity.kt"
+        )
+        for (rel in retryFiles) {
+            val src = locate(rel).readText()
+            assertTrue(
+                "$rel must reschedule capture retry runnable periodically while awaiting capture",
+                src.contains("postDelayed(this, CAPTURE_RETRY_MS)")
+            )
+        }
     }
 }

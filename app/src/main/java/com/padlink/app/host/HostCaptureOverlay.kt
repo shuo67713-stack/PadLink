@@ -45,9 +45,9 @@ class HostCaptureOverlay(
     }
 
     companion object {
-        private const val CAPTURE_RETRY_MS = 65L
-        private const val SLIM_PROBE_TIMEOUT_MS = 320L
-        private const val FULLSCREEN_PROBE_TIMEOUT_MS = 360L
+        private const val CAPTURE_RETRY_MS = 20L
+        private const val SLIM_PROBE_TIMEOUT_MS = 180L
+        private const val FULLSCREEN_PROBE_TIMEOUT_MS = 220L
         private const val CONFIRMED_TIMEOUT_MS = 1200L
         private const val SLIM_STRIP_WIDTH_DP = 3f
     }
@@ -57,7 +57,6 @@ class HostCaptureOverlay(
     private val mainHandler = Handler(Looper.getMainLooper())
 
     private var rootView: CaptureOverlayRootView? = null
-    private var edgeGlow: View? = null
     private var pillHint: TextView? = null
     private var attached = false
     private var active = false
@@ -95,11 +94,14 @@ class HostCaptureOverlay(
         }
     }
 
-    private val captureRetryRunnable = Runnable {
-        val v = rootView ?: return@Runnable
-        if (active && !everCaptured && v.hasWindowFocus()) {
-            v.requestFocus()
-            v.requestPointerCapture()
+    private val captureRetryRunnable = object : Runnable {
+        override fun run() {
+            val v = rootView ?: return
+            if (active && !everCaptured && v.hasWindowFocus()) {
+                v.requestFocus()
+                v.requestPointerCapture()
+                mainHandler.postDelayed(this, CAPTURE_RETRY_MS)
+            }
         }
     }
 
@@ -133,13 +135,6 @@ class HostCaptureOverlay(
                     }
                 }
                 .start()
-        }
-    }
-
-    private val edgeGlowDimRunnable = Runnable {
-        val glow = edgeGlow ?: return@Runnable
-        if (active) {
-            glow.animate().alpha(0.22f).setDuration(420L).start()
         }
     }
 
@@ -216,17 +211,6 @@ class HostCaptureOverlay(
             visibility = View.GONE
         }
 
-        val glow = View(context).apply {
-            setBackgroundColor(Color.parseColor("#AA4D9EFF"))
-            alpha = 0.85f
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                Gravity.RIGHT
-            )
-        }
-        root.addView(glow)
-
         val pillBg = GradientDrawable().apply {
             setColor(Color.parseColor("#B8141820"))
             cornerRadius = 18f * density
@@ -290,7 +274,6 @@ class HostCaptureOverlay(
         if (!added) return false
 
         rootView = root
-        edgeGlow = glow
         pillHint = pill
         attached = true
         runCatching { inputManager?.registerInputDeviceListener(inputDeviceListener, mainHandler) }
@@ -311,16 +294,7 @@ class HostCaptureOverlay(
         inputForwarder.resetLocalState()
         inputForwarder.syncPreferences()
 
-        updateEdgeGlow(crossingEdge)
-        if (!HostSessionService.hasShownCaptureHint) {
-            HostSessionService.hasShownCaptureHint = true
-            showFeedbackMessage(
-                "直控 $targetName · 往回划 / 点屏直达 / Ctrl+Alt+Q 切回",
-                durationMs = 1900L
-            )
-        } else {
-            pillHint?.visibility = View.GONE
-        }
+        pillHint?.visibility = View.GONE
 
         root.visibility = View.VISIBLE
         val updated = runCatching {
@@ -369,7 +343,6 @@ class HostCaptureOverlay(
         currentTier = CaptureTier.FULLSCREEN_OVERLAY
         everFocused = false
         everCaptured = false
-        updateEdgeGlow(currentCrossingEdge)
         val updated = runCatching {
             windowManager.updateViewLayout(root, buildActiveLayoutParams(currentTier, currentCrossingEdge))
             true
@@ -411,7 +384,6 @@ class HostCaptureOverlay(
                 }
             }
             root.clearFocus()
-            edgeGlow?.animate()?.cancel()
             pillHint?.animate()?.cancel()
             pillHint?.visibility = View.GONE
             root.visibility = View.GONE
@@ -451,7 +423,6 @@ class HostCaptureOverlay(
         runCatching { inputManager?.unregisterInputDeviceListener(inputDeviceListener) }
         val root = rootView
         rootView = null
-        edgeGlow = null
         pillHint = null
         attached = false
         if (root != null) {
@@ -462,27 +433,6 @@ class HostCaptureOverlay(
             }
             runCatching { windowManager.removeViewImmediate(root) }
         }
-    }
-
-    private fun updateEdgeGlow(crossingEdge: Byte) {
-        val glow = edgeGlow ?: return
-        val density = context.resources.displayMetrics.density
-        val desiredWidth = if (currentTier == CaptureTier.SLIM_EDGE) {
-            FrameLayout.LayoutParams.MATCH_PARENT
-        } else {
-            maxOf(4, (2f * density).toInt())
-        }
-        val desiredGravity = if (crossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
-        val params = glow.layoutParams as? FrameLayout.LayoutParams
-        if (params != null && (params.gravity != desiredGravity || params.width != desiredWidth)) {
-            params.gravity = desiredGravity
-            params.width = desiredWidth
-            glow.layoutParams = params
-        }
-        glow.animate().cancel()
-        glow.alpha = 0.85f
-        mainHandler.removeCallbacks(edgeGlowDimRunnable)
-        mainHandler.postDelayed(edgeGlowDimRunnable, 550L)
     }
 
     private fun showFeedbackMessage(msg: String, durationMs: Long = 1200L) {

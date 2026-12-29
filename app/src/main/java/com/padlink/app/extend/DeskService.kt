@@ -1,7 +1,9 @@
 package com.padlink.app.extend
 
 import android.app.*
+import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.media.MediaCodec
 import android.media.MediaFormat
 import android.os.*
@@ -23,16 +25,20 @@ class DeskService : Service() {
         internal var changed: (() -> Unit)? = null
         internal var message = "等待扫码"
         private const val CHANNEL = "padlink_desktop"
+        private const val KEY_CROSSING_EDGE = "crossing_edge"
+        private const val TOS_VIDEO = 0x88  // DSCP AF41 (WMM AC_VI)
+        private const val TOS_CURSOR = 0xB8 // DSCP EF (WMM AC_VO)
     }
     private val main = Handler(Looper.getMainLooper())
     private val encoder by lazy { DisplayEncoder(this) }
     private val cursorIo = Executors.newSingleThreadScheduledExecutor()
     private val screenOff = object : android.content.BroadcastReceiver() {
-        override fun onReceive(context: android.content.Context, intent: Intent) { stopSelf() }
+        override fun onReceive(context: Context, intent: Intent) { stopSelf() }
     }
     private val cursorPending = AtomicReference<Pair<Float, Float>?>()
     private val scheduled = AtomicBoolean()
-    @Volatile private var socket: SSLSocket? = null
+    @Volatile private var videoSocket: SSLSocket? = null
+    @Volatile private var cursorSocket: SSLSocket? = null
     @Volatile private var done = false
     private var capture: DeskCapture? = null
     internal var display: Display? = null
@@ -45,6 +51,20 @@ class DeskService : Service() {
         if (current !== this || done) return
         message = text
         changed?.invoke()
+    }
+    private fun loadCrossingEdge(): Byte {
+        val saved = getSharedPreferences(HostSessionService.PREF_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_CROSSING_EDGE, HostSessionService.crossingEdge.toInt())
+        return if (saved == PadLinkProtocol.EDGE_LEFT.toInt()) PadLinkProtocol.EDGE_LEFT else PadLinkProtocol.EDGE_RIGHT
+    }
+    internal fun setCrossingEdge(edge: Byte) {
+        val left = edge == PadLinkProtocol.EDGE_LEFT
+        HostSessionService.crossingEdge = if (left) PadLinkProtocol.EDGE_LEFT else PadLinkProtocol.EDGE_RIGHT
+        main.post { if (!done && current === this) capture?.setLeftEdge(left) }
+    }
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        capture?.refreshGeometry()
     }
     private fun buildFormat(screen: Display): String {
         val color = if (encoder.fullRange) " · 全色域" else ""
@@ -66,19 +86,30 @@ class DeskService : Service() {
         if (invite == null || HostSessionService.isRunning || ReceiverService.isRunning) { stopSelf(); return START_NOT_STICKY }
         val cap = DeskWire.rate(intent?.getIntExtra("fps", 120) ?: 120)
         val hevcEnabled = intent?.getBooleanExtra("hevc", true) ?: true
-        val quality = DeskQuality.fromId(intent?.getIntExtra("quality", DeskQuality.SHARP.id) ?: DeskQuality.SHARP.id)
+        val quality = DeskQuality.fromId(intent?.getIntExtra("quality", DeskQuality.BALANCED.id) ?: DeskQuality.BALANCED.id)
+        val initialEdge = loadCrossingEdge()
+        HostSessionService.crossingEdge = initialEdge
         current = this
         registerReceiver(screenOff, android.content.IntentFilter(Intent.ACTION_SCREEN_OFF))
         status("正在连接并探测编码器…")
         thread(name = "DeskEncoder") {
             try {
-                val link = DeskTls.connect(invite) { socket = it; check(!done) }
-                val source = DataInputStream(link.inputStream)
+                val videoLink = DeskTls.connect(invite, DeskWire.CHANNEL_VIDEO, TOS_VIDEO) {
+                    videoSocket = it
+                    check(!done)
+                }
+                val peerIp = videoLink.inetAddress?.hostAddress
+                val cursorLink = DeskTls.connect(invite, DeskWire.CHANNEL_CURSOR, TOS_CURSOR, preferredIp = peerIp) {
+                    cursorSocket = it
+                    check(!done)
+                }
+                val source = DataInputStream(videoLink.inputStream)
                 val offers = DeskWire.readOffer(source)
                 val screen = encoder.start(offers, cap, hevcEnabled, quality)
-                val out = DataOutputStream(BufferedOutputStream(link.outputStream, 131072))
+                val videoOut = DataOutputStream(BufferedOutputStream(videoLink.outputStream, 131072))
+                val cursorOut = DataOutputStream(BufferedOutputStream(cursorLink.outputStream, 256))
                 DeskWire.writeChoice(
-                    out,
+                    videoOut,
                     DeskChoice(
                         encoder.width,
                         encoder.height,
@@ -87,10 +118,13 @@ class DeskService : Service() {
                         encoder.fullRange
                     )
                 )
-                link.soTimeout = 12000
+                videoLink.soTimeout = 12000
+                cursorLink.soTimeout = 12000
                 cursorIo.scheduleWithFixedDelay({
-                    try { synchronized(out) { out.writeInt(DeskWire.PING); out.flush() } }
-                    catch (_: IOException) { terminate("扩展屏已断开") }
+                    try {
+                        synchronized(videoOut) { videoOut.writeInt(DeskWire.PING); videoOut.flush() }
+                        synchronized(cursorOut) { cursorOut.writeInt(DeskWire.PING); cursorOut.flush() }
+                    } catch (_: IOException) { terminate("扩展屏已断开") }
                 }, 2, 2, java.util.concurrent.TimeUnit.SECONDS)
                 thread(name = "DeskDisconnect") {
                     try { while (!done && source.read() == 1) { /* viewer acknowledged progress */ } }
@@ -100,19 +134,24 @@ class DeskService : Service() {
                     if (done || current !== this) return@post
                     display = screen
                     format = buildFormat(screen)
-                    val controls = DisplayInput(this, screen, ::status)
+                    val controls = DisplayInput(this, screen, encoder.dpi, ::status)
                     input = controls
-                    controls.onCursor = { x, y -> sendCursor(out, x, y) }
-                    capture = DeskCapture(this, controls, HostSessionService.crossingEdge == PadLinkProtocol.EDGE_LEFT,
-                        { sendCursor(out, -1f, -1f) }, ::status)
-                    status("已连接 · 选择应用在第二屏打开")
+                    controls.onCursor = { x, y -> sendCursor(cursorOut, x, y) }
+                    capture = DeskCapture(
+                        ctx = this,
+                        input = controls,
+                        initialLeft = initialEdge == PadLinkProtocol.EDGE_LEFT,
+                        hideCursor = { sendCursor(cursorOut, -1f, -1f) },
+                        status = ::status
+                    )
+                    status("已连接 · 鼠标划向屏幕边缘无缝进入第二屏")
                     controls.connect()
                     capture?.show()
                 }
                 val bitrateCtl = BitrateController(encoder.bitrate)
                 encoder.drain { data, pts, frameFlags ->
                     val t0 = SystemClock.elapsedRealtime()
-                    synchronized(out) { DeskWire.video(out, data, pts, frameFlags) }
+                    synchronized(videoOut) { DeskWire.video(videoOut, data, pts, frameFlags) }
                     if ((frameFlags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0) {
                         val now = SystemClock.elapsedRealtime()
                         val nextBps = bitrateCtl.onFrameSent(now - t0, now)
@@ -128,9 +167,13 @@ class DeskService : Service() {
                     }
                 }
             } catch (e: Exception) { terminate(e.message ?: "扩展屏不可用") }
-            finally { runCatching { socket?.close() }; encoder.close(); terminate("扩展已结束") }
+            finally { closeSockets(); encoder.close(); terminate("扩展已结束") }
         }
         return START_NOT_STICKY
+    }
+    private fun closeSockets() {
+        runCatching { videoSocket?.close() }
+        runCatching { cursorSocket?.close() }
     }
     private fun sendCursor(out: DataOutputStream, x: Float, y: Float) {
         if (done) return
@@ -159,7 +202,7 @@ class DeskService : Service() {
         done = true
         capture?.close(); input?.close(); input = null; display = null
         cursorIo.shutdownNow()
-        thread(name = "DeskStop") { runCatching { socket?.close() }; encoder.close() }
+        thread(name = "DeskStop") { closeSockets(); encoder.close() }
         changed?.invoke()
         super.onDestroy()
     }

@@ -41,11 +41,11 @@ internal enum class DeskQuality(
     val qpMaxP: Int
 ) {
     SHARP(0, 32, 42, 80, 100, 26, 28),
-    BALANCED(1, 24, 32, 60, 75, 28, 31),
+    BALANCED(1, 22, 30, 50, 65, 28, 32),
     SMOOTH(2, 16, 22, 36, 48, 30, 34);
 
     companion object {
-        fun fromId(id: Int): DeskQuality = entries.firstOrNull { it.id == id } ?: SHARP
+        fun fromId(id: Int): DeskQuality = entries.firstOrNull { it.id == id } ?: BALANCED
     }
 }
 
@@ -66,7 +66,9 @@ internal data class DeskChoice(
 )
 
 internal object DeskWire {
-    const val MAGIC = 0x504c4432
+    const val MAGIC = 0x504c4433
+    const val CHANNEL_VIDEO: Byte = 1
+    const val CHANNEL_CURSOR: Byte = 2
     const val MAX_FRAME = 8 * 1024 * 1024
     const val MAX_PROFILES = 8
     const val FLAG_HEVC = 1
@@ -167,6 +169,16 @@ internal object DeskWire {
         out.writeFloat(x)
         out.writeFloat(y)
         out.flush()
+    }
+
+    fun readCursorOrPing(input: DataInputStream, cursor: (Float, Float) -> Unit) {
+        val size = input.readInt()
+        if (size == PING) return
+        require(size == CURSOR) { "Unexpected cursor channel packet: $size" }
+        val x = input.readFloat()
+        val y = input.readFloat()
+        require((x == -1f && y == -1f) || (x in 0f..1f && y in 0f..1f))
+        cursor(x, y)
     }
 
     fun receive(input: DataInputStream, video: (ByteArray, Long, Int) -> Unit, cursor: (Float, Float) -> Unit) {

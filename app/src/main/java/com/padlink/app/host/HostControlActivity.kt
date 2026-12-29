@@ -30,12 +30,11 @@ class HostControlActivity : AppCompatActivity() {
     companion object {
         const val EXTRA_HOST_NAME = "host_name"
         const val EXTRA_CROSSING_EDGE = "crossing_edge"
-        private const val CAPTURE_RETRY_MS = 100L
+        private const val CAPTURE_RETRY_MS = 25L
         private const val CAPTURE_ACQUIRE_TIMEOUT_MS = 1800L
     }
 
     private lateinit var capturePad: CaptureRootView
-    private lateinit var edgeGlow: View
     private lateinit var pillHint: TextView
 
     private var inputManager: InputManager? = null
@@ -56,10 +55,13 @@ class HostControlActivity : AppCompatActivity() {
         )
     }
 
-    private val captureRetryRunnable = Runnable {
-        if (!exiting && !everCaptured && hasWindowFocus() && ::capturePad.isInitialized) {
-            capturePad.requestFocus()
-            capturePad.requestPointerCapture()
+    private val captureRetryRunnable = object : Runnable {
+        override fun run() {
+            if (!exiting && !everCaptured && hasWindowFocus() && ::capturePad.isInitialized) {
+                capturePad.requestFocus()
+                capturePad.requestPointerCapture()
+                mainHandler.postDelayed(this, CAPTURE_RETRY_MS)
+            }
         }
     }
 
@@ -80,12 +82,6 @@ class HostControlActivity : AppCompatActivity() {
                     }
                 }
                 .start()
-        }
-    }
-
-    private val edgeGlowDimRunnable = Runnable {
-        if (!exiting && ::edgeGlow.isInitialized) {
-            edgeGlow.animate().alpha(0.22f).setDuration(550L).start()
         }
     }
 
@@ -158,15 +154,6 @@ class HostControlActivity : AppCompatActivity() {
         inputForwarder.resetLocalState()
 
         refreshSessionConfig(intent)
-        updateEdgeGlowForCurrentEdge()
-
-        if (!HostSessionService.hasShownCaptureHint) {
-            HostSessionService.hasShownCaptureHint = true
-            flashPillMessage(
-                "直控 $currentTargetName · 往回划 / 点屏 / Ctrl+Alt+Q 切回（双向剪贴板已开启）",
-                durationMs = 2000L
-            )
-        }
 
         HostSessionService.onRemoteReturnRequested = {
             exitToHost(fromRemoteReturn = true)
@@ -203,20 +190,6 @@ class HostControlActivity : AppCompatActivity() {
         inputForwarder.syncPreferences()
     }
 
-    private fun updateEdgeGlowForCurrentEdge() {
-        if (!::edgeGlow.isInitialized) return
-        val params = edgeGlow.layoutParams as? FrameLayout.LayoutParams
-        val desiredGravity = if (currentCrossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
-        if (params != null && params.gravity != desiredGravity) {
-            params.gravity = desiredGravity
-            edgeGlow.layoutParams = params
-        }
-        edgeGlow.animate().cancel()
-        edgeGlow.alpha = 0.85f
-        mainHandler.removeCallbacks(edgeGlowDimRunnable)
-        mainHandler.postDelayed(edgeGlowDimRunnable, 650L)
-    }
-
     private fun buildTransparentOverlayUi(targetName: String, crossingEdge: Byte): View {
         val density = resources.displayMetrics.density
         val root = CaptureRootView(this).apply {
@@ -224,18 +197,6 @@ class HostControlActivity : AppCompatActivity() {
             isFocusable = true
             isFocusableInTouchMode = true
         }
-
-        edgeGlow = View(this).apply {
-            setBackgroundColor(Color.parseColor("#AA4D9EFF"))
-            alpha = 0.85f
-            layoutParams = FrameLayout.LayoutParams(
-                maxOf(4, (2f * density).toInt()),
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                if (crossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
-            )
-        }
-        root.addView(edgeGlow)
-        mainHandler.postDelayed(edgeGlowDimRunnable, 650L)
 
         val pillBg = GradientDrawable().apply {
             setColor(Color.parseColor("#B8141820"))
@@ -258,11 +219,6 @@ class HostControlActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         root.addView(pillHint)
-
-        if (!HostSessionService.hasShownCaptureHint) {
-            HostSessionService.hasShownCaptureHint = true
-            flashPillMessage("直控 $targetName · 往回划 / 点屏 / Ctrl+Alt+Q 切回（双向剪贴板已开启）", durationMs = 2000L)
-        }
 
         capturePad = root
         return root

@@ -13,6 +13,7 @@ import android.os.HandlerThread
 import android.os.IBinder
 import android.os.Looper
 import android.os.SystemClock
+import android.provider.Settings
 import android.view.Display
 import android.view.InputDevice
 import android.view.InputEvent
@@ -22,18 +23,31 @@ import android.view.MotionEvent
 import androidx.annotation.Keep
 import com.padlink.app.BuildConfig
 import com.padlink.app.IDisplayInput
+import com.padlink.app.host.HostSessionService
+import com.padlink.app.protocol.InputDeviceFilter
+import com.padlink.app.protocol.PadLinkProtocol
+import com.padlink.app.protocol.PointerMotionProcessor
 import rikka.shizuku.Shizuku
 import java.io.Closeable
 import kotlin.system.exitProcess
 
 /** Main-thread capture client. Only moveTask is called on a background thread. */
-class DisplayInput(context: Context, private val display: Display, private val onStatus: (String) -> Unit) : Closeable {
+class DisplayInput(
+    private val context: Context,
+    private val display: Display,
+    private val displayDpi: Int = context.resources.displayMetrics.densityDpi,
+    private val onStatus: (String) -> Unit
+) : Closeable {
     private val main = Handler(Looper.getMainLooper())
     private val thread = HandlerThread("PadLink-input").apply { start() }
     private val worker = Handler(thread.looper)
     private val events = Any()
+    private val controller = DeskPointerController()
     private var lastMove: Runnable? = null
     private var lastButtons = 0
+    private var cachedTouchpadDeviceId = Int.MIN_VALUE
+    private var cachedTouchpadSource = Int.MIN_VALUE
+    private var cachedTouchpadScale = 1.0f
     private val args = Shizuku.UserServiceArgs(ComponentName(context, DisplayInputService::class.java))
         .daemon(false).processNameSuffix("display_input").version(BuildConfig.VERSION_CODE)
     private val id = display.displayId
@@ -44,13 +58,7 @@ class DisplayInput(context: Context, private val display: Display, private val o
     val ready: Boolean get() = !closed && remote != null && display.isValid
     var onReturn: (() -> Unit)? = null
     var onCursor: ((Float, Float) -> Unit)? = null
-    private var active = false
-    private var left = false
-    private var x = 0f
-    private var y = 0f
     private val size = Point()
-    private var maxX = 1f
-    private var maxY = 1f
 
     private fun authorized() = runCatching {
         Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
@@ -59,7 +67,7 @@ class DisplayInput(context: Context, private val display: Display, private val o
     private fun fail(reason: String) {
         main.post {
             if (!closed) {
-                val returnToHost = active
+                val returnToHost = controller.isActive
                 close()
                 if (returnToHost) onReturn?.invoke()
                 onStatus(reason)
@@ -127,67 +135,157 @@ class DisplayInput(context: Context, private val display: Display, private val o
             onReturn?.invoke()
             return
         }
-        if (active) release()
+        if (controller.isActive) release()
         display.getRealSize(size)
         if (size.x < 2 || size.y < 2) {
             onReturn?.invoke()
             return fail("扩展屏尺寸无效")
         }
-        maxX = size.x - 1f
-        maxY = size.y - 1f
-        this.left = left
-        x = if (left) maxX else 0f
-        y = maxY * yRatio.coerceIn(0f, 1f)
-        active = true
-        send { it.enter() }
-        onCursor?.invoke(x / maxX, y / maxY)
+        val pointerSpeed = runCatching {
+            Settings.System.getInt(context.contentResolver, "pointer_speed", 0)
+        }.getOrDefault(0)
+        val pixelPerCount = PadLinkProtocol.computeCursorPixelPerCount(displayDpi / 160f, pointerSpeed)
+        val (nx, ny) = controller.enter(
+            left = left,
+            yRatio = yRatio,
+            width = size.x,
+            height = size.y,
+            pixelPerCount = pixelPerCount,
+            sensitivity = HostSessionService.pointerSensitivity,
+            naturalScroll = HostSessionService.naturalScroll,
+            nowMs = SystemClock.uptimeMillis()
+        )
+        send { it.enter() && it.pointer(nx, ny, 0, 0f, 0f, 0) }
+        onCursor?.invoke(nx, ny)
     }
 
     private fun capturing(): Boolean {
-        if (!active) return false
+        if (!controller.isActive) return false
         if (ready) return true
         fail("扩展屏已失效，已停止控制")
         return false
     }
 
+    private fun resolveTouchpadScale(event: MotionEvent): Float {
+        val devId = event.deviceId
+        val src = event.source
+        if (devId == cachedTouchpadDeviceId && src == cachedTouchpadSource) {
+            return cachedTouchpadScale
+        }
+        val computed = PointerMotionProcessor.computeTouchpadScale(
+            event.device?.getMotionRange(MotionEvent.AXIS_X, src)?.range
+        )
+        cachedTouchpadDeviceId = devId
+        cachedTouchpadSource = src
+        cachedTouchpadScale = computed
+        return computed
+    }
+
     fun pointer(event: MotionEvent): Boolean {
-        if (!capturing() || event.pointerCount != 1) return false
-        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) && !event.isFromSource(InputDevice.SOURCE_MOUSE)) return false
+        if (!capturing() || event.pointerCount <= 0) return false
+        val tool = event.getToolType(0)
+        if (!InputDeviceFilter.isAllowedMouseEvent(event.source, tool)) return false
         if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            controller.onCancel()
             release()
             onReturn?.invoke()
             return true
         }
-        val scroll = event.actionMasked == MotionEvent.ACTION_SCROLL
+        val buttons = event.buttonState and MOUSE_BUTTONS
+        val nowMs = SystemClock.uptimeMillis()
+        val update = if (InputDeviceFilter.isAbsoluteTouchpadEvent(event.source)) {
+            handleTouchpadEvent(event, buttons, nowMs)
+        } else {
+            handleRelativeMouseEvent(event, buttons, nowMs)
+        } ?: return true
+        if (update.returned) {
+            release()
+            onReturn?.invoke()
+            return true
+        }
+        if (update.cursorMoved) {
+            onCursor?.invoke(update.nx, update.ny)
+        }
+        val isPureMove = update.hScroll == 0f && update.vScroll == 0f &&
+            (event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE)
+        val nx = update.nx
+        val ny = update.ny
+        val outButtons = update.buttons
+        val h = update.hScroll
+        val v = update.vScroll
+        val meta = event.metaState
+        send(if (isPureMove) outButtons else null) { it.pointer(nx, ny, outButtons, h, v, meta) }
+        return true
+    }
+
+    private fun handleRelativeMouseEvent(event: MotionEvent, buttons: Int, nowMs: Long): DeskPointerUpdate? {
         fun sum(axis: Int): Float {
             var value = event.getAxisValue(axis)
             for (i in 0 until event.historySize) value += event.getHistoricalAxisValue(axis, i)
             return value
         }
-        val buttons = event.buttonState and MOUSE_BUTTONS
-        val move = event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE
-        if (move) {
-            val relative = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
-            val dx = sum(if (relative) MotionEvent.AXIS_X else MotionEvent.AXIS_RELATIVE_X)
-            val dy = sum(if (relative) MotionEvent.AXIS_Y else MotionEvent.AXIS_RELATIVE_Y)
-            if (!dx.isFinite() || !dy.isFinite()) return false
-            val next = x + dx
-            if (buttons == 0 && (if (left) next > maxX else next < 0f)) {
-                release()
-                onReturn?.invoke()
-                return true
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_MOVE,
+            MotionEvent.ACTION_HOVER_MOVE,
+            MotionEvent.ACTION_BUTTON_PRESS,
+            MotionEvent.ACTION_BUTTON_RELEASE,
+            MotionEvent.ACTION_DOWN,
+            MotionEvent.ACTION_UP -> {
+                val relative = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) ||
+                    event.isFromSource(InputDevice.SOURCE_TRACKBALL)
+                val dx = sum(if (relative) MotionEvent.AXIS_X else MotionEvent.AXIS_RELATIVE_X)
+                val dy = sum(if (relative) MotionEvent.AXIS_Y else MotionEvent.AXIS_RELATIVE_Y)
+                val isCompanionButton =
+                    event.actionMasked == MotionEvent.ACTION_BUTTON_PRESS ||
+                        event.actionMasked == MotionEvent.ACTION_BUTTON_RELEASE
+                controller.onRelativeMove(
+                    rawDx = dx,
+                    rawDy = dy,
+                    buttons = buttons,
+                    nowMs = nowMs,
+                    eventTimeMs = event.eventTime,
+                    isCompanionButtonEvent = isCompanionButton
+                )
             }
-            x = next.coerceIn(0f, maxX)
-            y = (y + dy).coerceIn(0f, maxY)
-            onCursor?.invoke(x / maxX, y / maxY)
+            MotionEvent.ACTION_SCROLL -> controller.onScroll(sum(MotionEvent.AXIS_VSCROLL), sum(MotionEvent.AXIS_HSCROLL), buttons)
+            else -> null
         }
-        val nx = x / maxX
-        val ny = y / maxY
-        val h = if (scroll) sum(MotionEvent.AXIS_HSCROLL) else 0f
-        val v = if (scroll) sum(MotionEvent.AXIS_VSCROLL) else 0f
-        val meta = event.metaState
-        send(if (move) buttons else null) { it.pointer(nx, ny, buttons, h, v, meta) }
-        return true
+    }
+
+    private fun handleTouchpadEvent(event: MotionEvent, buttons: Int, nowMs: Long): DeskPointerUpdate? {
+        fun sum(axis: Int): Float {
+            var value = event.getAxisValue(axis)
+            for (i in 0 until event.historySize) value += event.getHistoricalAxisValue(axis, i)
+            return value
+        }
+        return when (event.actionMasked) {
+            MotionEvent.ACTION_DOWN ->
+                controller.onTouchpadSingleDown(event.getPointerId(0), event.getX(0), event.getY(0), buttons)
+            MotionEvent.ACTION_MOVE -> {
+                val scale = resolveTouchpadScale(event)
+                when (event.pointerCount) {
+                    1 -> controller.onTouchpadSingleMove(event.getPointerId(0), event.getX(0), event.getY(0), scale, buttons, nowMs)
+                    2 -> {
+                        val avgX = (event.getX(0) + event.getX(1)) * 0.5f
+                        val avgY = (event.getY(0) + event.getY(1)) * 0.5f
+                        controller.onTouchpadTwoFingerMove(avgX, avgY, scale * PointerMotionProcessor.TOUCHPAD_SCROLL_FACTOR, buttons)
+                    }
+                    else -> controller.onTouchpadPointerReset(buttons)
+                }
+            }
+            MotionEvent.ACTION_POINTER_UP -> {
+                if (event.pointerCount == 2) {
+                    val remainIndex = if (event.actionIndex == 0) 1 else 0
+                    controller.onTouchpadSingleDown(event.getPointerId(remainIndex), event.getX(remainIndex), event.getY(remainIndex), buttons)
+                } else {
+                    controller.onTouchpadPointerReset(buttons)
+                }
+            }
+            MotionEvent.ACTION_POINTER_DOWN, MotionEvent.ACTION_UP -> controller.onTouchpadPointerReset(buttons)
+            MotionEvent.ACTION_BUTTON_PRESS, MotionEvent.ACTION_BUTTON_RELEASE -> controller.onButtonsOnly(buttons)
+            MotionEvent.ACTION_SCROLL -> controller.onScroll(sum(MotionEvent.AXIS_VSCROLL), sum(MotionEvent.AXIS_HSCROLL), buttons)
+            else -> null
+        }
     }
 
     fun key(event: KeyEvent): Boolean {
@@ -206,7 +304,7 @@ class DisplayInput(context: Context, private val display: Display, private val o
         runCatching { remote?.moveTask(packageName, restore) == true }.getOrDefault(false)
 
     fun release() {
-        active = false
+        controller.reset()
         lastMove = null
         worker.removeCallbacksAndMessages(events)
         val service = remote ?: return
@@ -237,7 +335,8 @@ private fun textKey(code: Int) = when (code) {
     in KeyEvent.KEYCODE_ESCAPE..KeyEvent.KEYCODE_CAPS_LOCK,
     in KeyEvent.KEYCODE_MOVE_HOME..KeyEvent.KEYCODE_INSERT,
     in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_NUMPAD_RIGHT_PAREN,
-    KeyEvent.KEYCODE_PLUS, KeyEvent.KEYCODE_COPY, KeyEvent.KEYCODE_CUT, KeyEvent.KEYCODE_PASTE -> true
+    KeyEvent.KEYCODE_PLUS, KeyEvent.KEYCODE_COPY, KeyEvent.KEYCODE_CUT, KeyEvent.KEYCODE_PASTE,
+    KeyEvent.KEYCODE_BACK -> true
     else -> false
 }
 
@@ -259,6 +358,9 @@ class DisplayInputService : IDisplayInput.Stub() {
     private var id = -1
     private var name = ""
     private var unique = ""
+    private var cachedWidth = 0
+    private var cachedHeight = 0
+    private var lastVerifiedAtMs = -1000L
     private var active = false
     private var buttons = 0
     private var downTime = 0L
@@ -274,7 +376,18 @@ class DisplayInputService : IDisplayInput.Stub() {
             info.field("ownerPackageName") == BuildConfig.APPLICATION_ID && info.field("name") == name)
         val current = info.field("uniqueId") as String
         check(current.isNotBlank() && (unique.isEmpty() || unique == current))
+        cachedWidth = info.field("logicalWidth") as Int
+        cachedHeight = info.field("logicalHeight") as Int
+        lastVerifiedAtMs = SystemClock.uptimeMillis()
         return info
+    }
+
+    private fun ensureVerifiedRecently() {
+        check(id > Display.DEFAULT_DISPLAY && uid == Binder.getCallingUid())
+        val now = SystemClock.uptimeMillis()
+        if (cachedWidth < 2 || cachedHeight < 2 || now - lastVerifiedAtMs >= 200L) {
+            checkedDisplay()
+        }
     }
 
     @Synchronized override fun attach(displayId: Int, displayName: String?): Boolean = runCatching {
@@ -299,9 +412,9 @@ class DisplayInputService : IDisplayInput.Stub() {
 
     private fun inject(event: InputEvent) {
         check(active && id > 0)
+        ensureVerifiedRecently()
         setDisplay.invoke(event, id)
         check(getDisplay.invoke(event) == id)
-        checkedDisplay()
         check(injectMethod.invoke(input, event, 0) == true)
     }
 
@@ -323,9 +436,9 @@ class DisplayInputService : IDisplayInput.Stub() {
 
     @Synchronized override fun pointer(x: Float, y: Float, state: Int, h: Float, v: Float, meta: Int): Boolean = runCatching {
         check(active && state in 0..MOUSE_BUTTONS && x in 0f..1f && y in 0f..1f && h.isFinite() && v.isFinite())
-        val info = checkedDisplay()
-        px = x * ((info.field("logicalWidth") as Int) - 1)
-        py = y * ((info.field("logicalHeight") as Int) - 1)
+        ensureVerifiedRecently()
+        px = x * (cachedWidth - 1)
+        py = y * (cachedHeight - 1)
         val old = buttons
         if (old == 0 && state != 0) {
             downTime = SystemClock.uptimeMillis()

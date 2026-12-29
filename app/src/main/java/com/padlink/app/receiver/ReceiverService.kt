@@ -203,7 +203,8 @@ class ReceiverService : Service() {
         keepAliveOverlay = KeepAliveOverlay(this)
         returnEdgeOverlay = EdgeTriggerOverlay(
             context = this,
-            stripWidthDp = EdgeTriggerOverlay.DEFAULT_RECEIVER_RETURN_STRIP_WIDTH_DP
+            stripWidthDp = EdgeTriggerOverlay.DEFAULT_RECEIVER_RETURN_STRIP_WIDTH_DP,
+            cornerDeadzoneDp = EdgeTriggerOverlay.DEFAULT_RECEIVER_CORNER_DEADZONE_DP
         ) { inEdge, _ ->
             synchronized(detectorLock) {
                 returnDetector.onEdgeHover(inEdge)

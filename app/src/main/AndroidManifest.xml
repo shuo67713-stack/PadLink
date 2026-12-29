@@ -42,6 +42,15 @@
         <activity android:name=".extend.DeskActivity" android:exported="false" android:launchMode="singleTop" />
         <activity android:name=".extend.ViewerActivity" android:exported="false" android:screenOrientation="sensorLandscape" />
         <activity android:name=".extend.DeskHome" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="com.padlink.app.desktop" />
+        <activity
+            android:name=".extend.DeskCaptureActivity"
+            android:autoRemoveFromRecents="true"
+            android:configChanges="keyboard|keyboardHidden|navigation|orientation|screenSize|smallestScreenSize"
+            android:excludeFromRecents="true"
+            android:exported="false"
+            android:launchMode="singleInstance"
+            android:taskAffinity=""
+            android:theme="@style/Theme.PadLink.Transparent" />
         <service android:name=".extend.DeskService" android:exported="false" android:foregroundServiceType="specialUse">
             <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User initiated independent second display and local hardware encoding" />
         </service>
