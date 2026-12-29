@@ -61,8 +61,9 @@ class HostSessionService : Service() {
 
         private const val CHANNEL_ID = "padlink_host"
         private const val NOTIF_ID = 1002
-        private const val EDGE_DWELL_MS = 45L
-        private const val RETURN_COOLDOWN_MS = 650L
+        private const val EDGE_DWELL_MS = 25L
+        private const val RETURN_COOLDOWN_MS = 220L
+        private const val PENDING_CLIP_TTL_MS = 3500L
         private const val SOCKET_SO_TIMEOUT_MS = 6500
         private const val MAX_RECONNECT_ATTEMPTS = 3
         private const val RECONNECT_BACKOFF_MS = 1500L
@@ -121,6 +122,12 @@ class HostSessionService : Service() {
         @Volatile
         var onRemoteReturnRequested: (() -> Unit)? = null
 
+        @Volatile
+        private var pendingRemoteClipText: String? = null
+
+        @Volatile
+        private var pendingRemoteClipAtMs: Long = 0L
+
         fun sendFrame(type: Byte, payload: ByteArray) {
             instance?.enqueueFrame(type, payload)
         }
@@ -133,8 +140,19 @@ class HostSessionService : Service() {
                 cm.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
             }.getOrNull().orEmpty()
             val bytes = svc.clipboardSync.prepareOutgoing(text, force = force) ?: return false
+            pendingRemoteClipText = null
             svc.enqueueFrame(PadLinkProtocol.MSG_CLIPBOARD, bytes)
             return true
+        }
+
+        fun flushPendingRemoteClipboard(context: Context) {
+            val text = pendingRemoteClipText ?: return
+            pendingRemoteClipText = null
+            if (SystemClock.uptimeMillis() - pendingRemoteClipAtMs > PENDING_CLIP_TTL_MS) return
+            runCatching {
+                val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                cm.setPrimaryClip(ClipData.newPlainText("PadLink", text))
+            }
         }
     }
 
@@ -146,6 +164,8 @@ class HostSessionService : Service() {
     private var socket: Socket? = null
     private var netThread: Thread? = null
     private var edgeOverlay: EdgeTriggerOverlay? = null
+    private var captureOverlay: HostCaptureOverlay? = null
+    private var overlayCaptureSupported: Boolean = true
 
     private val edgeGate = HostEdgeGate(RETURN_COOLDOWN_MS)
     private val clipboardSync = PadLinkProtocol.ClipboardSyncTracker()
@@ -171,6 +191,11 @@ class HostSessionService : Service() {
                 mainHandler.post { handleHostEdgeHover(inEdge, yRatio) }
             }
         }
+        captureOverlay = HostCaptureOverlay(
+            context = this,
+            onCaptureExited = { onCaptureExited() },
+            onFallbackToActivity = { fallbackToActivityCapture() }
+        )
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -251,7 +276,8 @@ class HostSessionService : Service() {
         isCapturing = true
         lastEnteredByEdge = (yRatio != null)
         mainHandler.removeCallbacks(edgeTriggerRunnable)
-        edgeOverlay?.hide()
+        // Suspend in place (<1ms) instead of removeViewImmediate to eliminate window churn
+        edgeOverlay?.suspend(notifyExit = true)
 
         val receiverReturnEdge = PadLinkProtocol.oppositeEdge(crossingEdge)
         enqueueFrame(
@@ -259,6 +285,32 @@ class HostSessionService : Service() {
             PadLinkProtocol.encodeEdgeEnter(receiverReturnEdge, yRatio)
         )
 
+        val displayName = targetDisplayName.ifBlank { "另一台平板" }
+        val useOverlayCapture = overlayCaptureSupported && Settings.canDrawOverlays(this)
+        if (useOverlayCapture) {
+            onRemoteReturnRequested = {
+                captureOverlay?.deactivate(fromRemoteReturn = true)
+            }
+            if (captureOverlay?.activate(displayName, crossingEdge) == true) {
+                notifyUi()
+                return
+            }
+            onRemoteReturnRequested = null
+        }
+
+        launchActivityCapture()
+        notifyUi()
+    }
+
+    private fun fallbackToActivityCapture() {
+        overlayCaptureSupported = false
+        captureOverlay?.detach()
+        if (isConnected && isCapturing) {
+            launchActivityCapture()
+        }
+    }
+
+    private fun launchActivityCapture() {
         val launch = Intent(this, HostControlActivity::class.java).apply {
             addFlags(CAPTURE_LAUNCH_FLAGS)
             putExtra(HostControlActivity.EXTRA_HOST_NAME, targetDisplayName)
@@ -268,14 +320,18 @@ class HostSessionService : Service() {
             isCapturing = false
             attachEdgeStripIfAllowed()
         }
-        notifyUi()
     }
 
     fun onCaptureExited() {
         isCapturing = false
+        onRemoteReturnRequested = null
         edgeGate.onCaptureExited(SystemClock.uptimeMillis(), enteredByEdge = lastEnteredByEdge)
         if (isConnected) {
-            mainHandler.post { attachEdgeStripIfAllowed() }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                attachEdgeStripIfAllowed()
+            } else {
+                mainHandler.post { attachEdgeStripIfAllowed() }
+            }
         }
         notifyUi()
     }
@@ -288,6 +344,9 @@ class HostSessionService : Service() {
     private fun attachEdgeStripIfAllowed() {
         if (Settings.canDrawOverlays(this)) {
             edgeOverlay?.show(crossingEdge)
+            if (overlayCaptureSupported) {
+                captureOverlay?.attach()
+            }
         }
     }
 
@@ -433,6 +492,13 @@ class HostSessionService : Service() {
                                 val remoteText = String(frame.payload, StandardCharsets.UTF_8)
                                 if (remoteText.isNotEmpty()) {
                                     clipboardSync.recordRemoteReceived(remoteText)
+                                    val focusedNow = isCapturing
+                                    if (!focusedNow) {
+                                        pendingRemoteClipText = remoteText
+                                        pendingRemoteClipAtMs = SystemClock.uptimeMillis()
+                                    } else {
+                                        pendingRemoteClipText = null
+                                    }
                                     mainHandler.post {
                                         runCatching {
                                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
@@ -503,7 +569,9 @@ class HostSessionService : Service() {
         hasShownCaptureHint = false
         edgeGate.reset()
         clipboardSync.reset()
+        pendingRemoteClipText = null
         mainHandler.removeCallbacks(edgeTriggerRunnable)
+        captureOverlay?.detach()
         edgeOverlay?.hide()
         sendQueue.offer(POISON_FRAME)
         runCatching { socket?.close() }

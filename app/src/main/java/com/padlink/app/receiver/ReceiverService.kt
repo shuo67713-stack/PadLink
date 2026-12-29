@@ -35,6 +35,7 @@ import java.io.DataOutputStream
 import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 
 class ReceiverService : Service() {
@@ -46,6 +47,7 @@ class ReceiverService : Service() {
         private const val MAX_BIND_ATTEMPTS = 4
         private const val CLIENT_SO_TIMEOUT_MS = 6500
         private const val SNAP_VELOCITY_RESET_MS = EntrySnapAligner.DEFAULT_VELOCITY_RESET_MS
+        private const val CLIPBOARD_PRESYNC_INTERVAL_MS = 1200L
 
         @Volatile
         var isRunning: Boolean = false
@@ -70,6 +72,22 @@ class ReceiverService : Service() {
     private val entrySnapAligner = EntrySnapAligner()
     private var inRemoteSession: Boolean = false
     private var pendingSnapRunnable: Runnable? = null
+
+    @Volatile
+    private var activeOutput: DataOutputStream? = null
+    private val clipboardSyncPending = AtomicBoolean(false)
+    private val clipboardExecutor = Executors.newSingleThreadExecutor { r ->
+        Thread(r, "PadLink-RecvClip").apply { isDaemon = true }
+    }
+
+    private val clipboardPreSyncRunnable = object : Runnable {
+        override fun run() {
+            if (!running.get() || !isInRemoteSession()) return
+            val out = activeOutput ?: return
+            scheduleAsyncClipboardSync(out)
+            mainHandler.postDelayed(this, CLIPBOARD_PRESYNC_INTERVAL_MS)
+        }
+    }
 
     @Volatile
     private var uhidService: IUhidService? = null
@@ -284,6 +302,7 @@ class ReceiverService : Service() {
         try {
             val input = DataInputStream(BufferedInputStream(client.getInputStream(), 1024))
             val output = DataOutputStream(BufferedOutputStream(client.getOutputStream(), 1024))
+            activeOutput = output
 
             while (running.get() && !client.isClosed) {
                 val frame = PadLinkProtocol.readFrame(input)
@@ -307,12 +326,15 @@ class ReceiverService : Service() {
                                     returnDetector.onMouseDeltaX(dx, buttons, SystemClock.uptimeMillis())
                                 }
                                 if (shouldReturn) {
-                                    // Push changed receiver clipboard before MSG_RETURN_HOST so Host writes
-                                    // it while HostControlActivity still owns window focus.
-                                    exitRemoteSession(output)
+                                    // Send MSG_RETURN_HOST IMMEDIATELY (0ms) so host regains control
+                                    // without stalling on Shizuku clipboard Binder IPC; clipboard is
+                                    // pre-synced during remote session and flushed asynchronously.
+                                    cancelPendingSnap()
+                                    runCatching { uhidService?.releaseAll() }
                                     synchronized(outputLock) {
                                         PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_RETURN_HOST, ByteArray(0))
                                     }
+                                    exitRemoteSession(output, alreadyReleased = true)
                                 }
                             }
                         }
@@ -366,7 +388,8 @@ class ReceiverService : Service() {
         } catch (_: Throwable) {
             // client disconnected or heartbeat watchdog timed out
         } finally {
-            exitRemoteSession(output = null)
+            activeOutput = null
+            exitRemoteSession(output = null, detachEdgeOverlay = true)
             clipboardSync.reset()
             runCatching { client.close() }
             if (activeClient === client) {
@@ -379,10 +402,14 @@ class ReceiverService : Service() {
         }
     }
 
+    private fun isInRemoteSession(): Boolean = synchronized(sessionLock) { inRemoteSession }
+
     private fun enterRemoteSession() {
         synchronized(sessionLock) {
             inRemoteSession = true
         }
+        mainHandler.removeCallbacks(clipboardPreSyncRunnable)
+        mainHandler.postDelayed(clipboardPreSyncRunnable, CLIPBOARD_PRESYNC_INTERVAL_MS)
     }
 
     private fun consumeRemoteSession(): Boolean = synchronized(sessionLock) {
@@ -395,19 +422,53 @@ class ReceiverService : Service() {
         synchronized(sessionLock) {
             inRemoteSession = false
         }
+        mainHandler.removeCallbacks(clipboardPreSyncRunnable)
         cancelPendingSnap()
     }
 
-    private fun exitRemoteSession(output: DataOutputStream?) {
-        cancelPendingSnap()
-        runCatching { uhidService?.releaseAll() }
-        if (!consumeRemoteSession()) return
+    private fun exitRemoteSession(
+        output: DataOutputStream?,
+        alreadyReleased: Boolean = false,
+        detachEdgeOverlay: Boolean = false
+    ) {
+        if (!alreadyReleased) {
+            cancelPendingSnap()
+            runCatching { uhidService?.releaseAll() }
+        }
+        val wasInSession = consumeRemoteSession()
+        if (detachEdgeOverlay) {
+            mainHandler.removeCallbacks(clipboardPreSyncRunnable)
+            mainHandler.post {
+                returnEdgeOverlay?.hide()
+                keepAliveOverlay?.setKeepScreenOn(false)
+            }
+            return
+        }
+        if (!wasInSession) return
+        mainHandler.removeCallbacks(clipboardPreSyncRunnable)
         mainHandler.post {
-            returnEdgeOverlay?.hide()
+            // Suspend instead of removeViewImmediate to avoid per-crossing window churn
+            returnEdgeOverlay?.suspend(notifyExit = true)
             keepAliveOverlay?.setKeepScreenOn(false)
         }
         if (output != null) {
-            syncReceiverClipboardToHost(output)
+            scheduleAsyncClipboardSync(output)
+        }
+    }
+
+    private fun scheduleAsyncClipboardSync(output: DataOutputStream) {
+        if (!clipboardSyncPending.compareAndSet(false, true)) return
+        runCatching {
+            clipboardExecutor.execute {
+                try {
+                    if (!running.get() || activeOutput !== output) return@execute
+                    syncReceiverClipboardToHost(output)
+                } finally {
+                    clipboardSyncPending.set(false)
+                }
+            }
+        }.onFailure {
+            clipboardSyncPending.set(false)
         }
     }
 
@@ -503,7 +564,9 @@ class ReceiverService : Service() {
         running.set(false)
         isRunning = false
         serviceBound = false
+        activeOutput = null
         resetRemoteSessionState()
+        runCatching { clipboardExecutor.shutdownNow() }
         mainHandler.removeCallbacks(bindRetryRunnable)
         Shizuku.removeBinderDeadListener(binderDeadListener)
         Shizuku.removeBinderReceivedListener(binderReceivedListener)

@@ -804,4 +804,131 @@ class ProtocolAndHidTest {
         assertTrue(src.contains("fun hide(notifyExit: Boolean = true)"))
         assertTrue(src.contains("hide(notifyExit = false)"))
     }
+
+    @Test
+    fun hostEdgeGateUnlocksImmediatelyAfterExplicitExitForFastBackAndForth() {
+        val gate = HostEdgeGate() // default 220ms cooldown
+        gate.onCaptureExited(nowMs = 1000L, enteredByEdge = true)
+
+        // Immediately parked at edge inside cooldown -> blocked
+        assertFalse(gate.onEdgeHover(inEdge = true, nowMs = 1030L))
+
+        // User pulls cursor out of the edge strip into host screen -> unlocks immediately
+        assertFalse(gate.onEdgeHover(inEdge = false, nowMs = 1060L))
+
+        // Immediate deliberate swipe back to edge (even before 220ms) succeeds with zero sticky wall
+        assertTrue(gate.onEdgeHover(inEdge = true, nowMs = 1120L))
+    }
+
+    @Test
+    fun returnEdgeDetectorTunedDefaultsAreSnappyWhileGuardingEntryAndDrag() {
+        val detector = ReturnEdgeDetector() // default 220ms cooldown, 16 push threshold
+        detector.onEnterRemote(PadLinkProtocol.EDGE_LEFT, nowMs = 1000L)
+        detector.onEdgeHover(true)
+
+        // Entry snap window (<220ms) is still protected
+        assertFalse(detector.onMouseDeltaX(-40, buttonsDown = 0, nowMs = 1150L))
+
+        // Dragging across return edge is still blocked after cooldown
+        assertFalse(detector.onMouseDeltaX(-40, buttonsDown = 1, nowMs = 1250L))
+
+        // Deliberate push after 220ms triggers snappily at 16 counts
+        assertFalse(detector.onMouseDeltaX(-10, buttonsDown = 0, nowMs = 1260L))
+        assertTrue(detector.onMouseDeltaX(-6, buttonsDown = 0, nowMs = 1270L))
+    }
+
+    @Test
+    fun uhidClipboardCacheHitsInSingleCallAndRecoversOnFailure() {
+        val fake = FakeClipboardService()
+        val readCache = UhidUserService.ClipboardMethodCache()
+        val writeCache = UhidUserService.ClipboardMethodCache()
+
+        // First read discovers ("android", 4-arg) in 2 calls and caches it
+        val firstRead = UhidUserService.tryReadClipboardFromService(
+            svc = fake,
+            pkgCandidates = arrayOf("com.android.shell", "android"),
+            userId = 0,
+            deviceId = 0,
+            cache = readCache
+        ) { it as? String }
+        assertEquals("FromColorOS15", firstRead)
+        assertEquals(2, fake.getCalls.size)
+
+        // Second read hits cached (4-arg, "android") in a SINGLE call
+        fake.getCalls.clear()
+        val secondRead = UhidUserService.tryReadClipboardFromService(
+            svc = fake,
+            pkgCandidates = arrayOf("com.android.shell", "android"),
+            userId = 0,
+            deviceId = 0,
+            cache = readCache
+        ) { it as? String }
+        assertEquals("FromColorOS15", secondRead)
+        assertEquals(listOf("4:android:0:0"), fake.getCalls)
+
+        // First write discovers (5-arg, "android") in 2 calls; second write hits in 1 call
+        assertTrue(
+            UhidUserService.tryWriteClipboardToService(
+                svc = fake,
+                clip = null,
+                pkgCandidates = arrayOf("com.android.shell", "android"),
+                userId = 0,
+                deviceId = 0,
+                cache = writeCache
+            )
+        )
+        assertEquals(2, fake.setCalls.size)
+        fake.setCalls.clear()
+        assertTrue(
+            UhidUserService.tryWriteClipboardToService(
+                svc = fake,
+                clip = null,
+                pkgCandidates = arrayOf("com.android.shell", "android"),
+                userId = 0,
+                deviceId = 0,
+                cache = writeCache
+            )
+        )
+        assertEquals(listOf("5:android:0:0"), fake.setCalls)
+
+        // Cache mismatch / failure recovers transparently via full scan
+        val brokenMethod = FakeClipboardService::class.java.methods.first {
+            it.name == "setPrimaryClip" && it.parameterTypes.size == 5
+        }
+        writeCache.put(FakeClipboardService::class.java, brokenMethod, "com.android.shell")
+        fake.setCalls.clear()
+        assertTrue(
+            UhidUserService.tryWriteClipboardToService(
+                svc = fake,
+                clip = null,
+                pkgCandidates = arrayOf("com.android.shell", "android"),
+                userId = 0,
+                deviceId = 0,
+                cache = writeCache
+            )
+        )
+        assertEquals(listOf("5:com.android.shell:0:0", "5:android:0:0"), fake.setCalls)
+    }
+
+    @Test
+    fun zeroActivityOverlayCaptureAndNonBlockingReturnInvariants() {
+        fun locate(rel: String): File {
+            return listOf(File(rel), File("app/$rel")).first { it.exists() }
+        }
+
+        val overlayCaptureSrc = locate("src/main/java/com/padlink/app/host/HostCaptureOverlay.kt").readText()
+        assertTrue(overlayCaptureSrc.contains("FLAG_ALT_FOCUSABLE_IM"))
+        assertTrue(overlayCaptureSrc.contains("SOFT_INPUT_STATE_UNCHANGED"))
+        assertTrue(overlayCaptureSrc.contains("onFallbackToActivity"))
+        assertTrue(overlayCaptureSrc.contains("requestPointerCapture()"))
+
+        val edgeOverlaySrc = locate("src/main/java/com/padlink/app/ui/EdgeTriggerOverlay.kt").readText()
+        assertTrue(edgeOverlaySrc.contains("fun suspend(notifyExit: Boolean = true)"))
+
+        val receiverSrc = locate("src/main/java/com/padlink/app/receiver/ReceiverService.kt").readText()
+        val returnMsgIdx = receiverSrc.indexOf("PadLinkProtocol.MSG_RETURN_HOST")
+        val exitSessionIdx = receiverSrc.indexOf("exitRemoteSession(output, alreadyReleased = true)")
+        assertTrue("MSG_RETURN_HOST must be written before exitRemoteSession", returnMsgIdx in 1 until exitSessionIdx)
+        assertTrue(receiverSrc.contains("scheduleAsyncClipboardSync"))
+    }
 }

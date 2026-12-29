@@ -94,23 +94,37 @@ class EdgeTriggerOverlay(
     private var currentEdge: Byte = PadLinkProtocol.EDGE_RIGHT
     private var currentBounds = EdgeStripBounds(0, 1)
     private var currentScreenHeight = 1
+    private var suspended = false
 
-    fun isAttached(): Boolean = stripView != null
+    fun isAttached(): Boolean = stripView != null && !suspended
 
     fun show(edge: Byte): Boolean {
         if (!Settings.canDrawOverlays(context)) return false
-        if (stripView != null && currentEdge == edge) {
+        val existing = stripView
+        if (existing != null && currentEdge == edge) {
+            suspended = false
+            existing.visibility = View.VISIBLE
+            refreshGeometry()
+            return true
+        }
+        if (existing != null) {
+            // Edge switched while attached: update in place silently without addView/removeView churn
+            currentEdge = edge
+            suspended = false
+            existing.visibility = View.VISIBLE
             refreshGeometry()
             return true
         }
         hide(notifyExit = false)
 
         currentEdge = edge
+        suspended = false
         val params = buildLayoutParams(edge)
 
         val view = View(context).apply {
             setBackgroundColor(Color.TRANSPARENT)
             setOnHoverListener { _, event ->
+                if (suspended) return@setOnHoverListener false
                 val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
                 if (!InputDeviceFilter.isAllowedMouseEvent(event.source, tool)) {
                     return@setOnHoverListener false
@@ -145,16 +159,53 @@ class EdgeTriggerOverlay(
 
     fun refreshGeometry() {
         val v = stripView ?: return
-        val params = buildLayoutParams(currentEdge)
+        val params = if (suspended) buildSuspendedLayoutParams() else buildLayoutParams(currentEdge)
         runCatching { windowManager.updateViewLayout(v, params) }
+    }
+
+    /**
+     * Suspends hover detection in <1ms without destroying the underlying WindowManager surface,
+     * eliminating SurfaceFlinger/InputChannel addView/removeView churn on rapid edge crossings.
+     */
+    fun suspend(notifyExit: Boolean = true) {
+        val v = stripView ?: return
+        if (suspended) return
+        suspended = true
+        v.visibility = View.GONE
+        runCatching { windowManager.updateViewLayout(v, buildSuspendedLayoutParams()) }
+        if (notifyExit) {
+            onHoverStateChanged(false, 0.5f)
+        }
     }
 
     fun hide(notifyExit: Boolean = true) {
         val v = stripView ?: return
         stripView = null
+        suspended = false
         runCatching { windowManager.removeViewImmediate(v) }
         if (notifyExit) {
             onHoverStateChanged(false, 0.5f)
+        }
+    }
+
+    private fun buildSuspendedLayoutParams(): WindowManager.LayoutParams {
+        val type = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION")
+            WindowManager.LayoutParams.TYPE_PHONE
+        }
+        return WindowManager.LayoutParams(
+            0,
+            0,
+            type,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCHABLE or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+            PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
         }
     }
 

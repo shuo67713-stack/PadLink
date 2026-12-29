@@ -6,8 +6,8 @@ package com.padlink.app.protocol
  * Includes cooldown guard and drag protection (never crosses while any mouse button is held).
  */
 class ReturnEdgeDetector(
-    private val cooldownMs: Long = 400L,
-    private val pushThreshold: Int = 28
+    private val cooldownMs: Long = 220L,
+    private val pushThreshold: Int = 16
 ) {
     private var returnEdge: Byte = PadLinkProtocol.EDGE_LEFT
     private var enteredAtMs: Long = 0L
@@ -74,7 +74,7 @@ class ReturnEdgeDetector(
  * - Never swallows the first crossing when the user exited from a non-edge entry (e.g. button)
  *   or already moved the cursor off the edge before the strip observed a hover.
  */
-class HostEdgeGate(private val returnCooldownMs: Long = 650L) {
+class HostEdgeGate(private val returnCooldownMs: Long = 220L) {
     private var cooldownUntilMs: Long = 0L
     private var watchCooldownHover: Boolean = false
     private var requireExitBeforeReenter: Boolean = false
@@ -87,6 +87,10 @@ class HostEdgeGate(private val returnCooldownMs: Long = 650L) {
 
     fun onEdgeHover(inEdge: Boolean, nowMs: Long): Boolean {
         if (!inEdge) {
+            // Once the cursor genuinely exits the edge strip back into the host screen,
+            // it can no longer bounce back accidentally; clear cooldown immediately so fast
+            // back-and-forth crossings never hit a sticky wall.
+            cooldownUntilMs = 0L
             watchCooldownHover = false
             requireExitBeforeReenter = false
             return false

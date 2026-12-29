@@ -130,26 +130,79 @@ class UhidUserService : IUhidService.Stub {
             return if (utf8.size <= maxBytes) candidate else null
         }
 
+        internal class ClipboardMethodCache {
+            var serviceClass: Class<*>? = null
+            var method: Method? = null
+            var pkg: String? = null
+
+            fun get(svcClass: Class<*>): Pair<Method, String>? {
+                if (serviceClass != svcClass) return null
+                val m = method ?: return null
+                val p = pkg ?: return null
+                return m to p
+            }
+
+            fun put(svcClass: Class<*>, m: Method, p: String) {
+                serviceClass = svcClass
+                method = m
+                pkg = p
+            }
+
+            fun clear() {
+                serviceClass = null
+                method = null
+                pkg = null
+            }
+        }
+
         internal fun tryReadClipboardFromService(
             svc: Any,
             pkgCandidates: Array<String>,
             userId: Int = 0,
             deviceId: Int = 0,
+            cache: ClipboardMethodCache? = null,
             extractText: (Any) -> String?
         ): String? {
-            val methods = sortClipboardMethodsByArityDesc(svc.javaClass.methods, "getPrimaryClip")
+            val svcClass = svc.javaClass
+            val cached = cache?.get(svcClass)
+            if (cached != null) {
+                val (cachedMethod, cachedPkg) = cached
+                if (!Modifier.isPublic(cachedMethod.declaringClass.modifiers)) {
+                    runCatching { cachedMethod.isAccessible = true }
+                }
+                val cachedArgs = buildGetPrimaryClipArgs(cachedMethod.parameterTypes, cachedPkg, userId, deviceId)
+                if (cachedArgs != null) {
+                    try {
+                        val rawClip = cachedMethod.invoke(svc, *cachedArgs)
+                        if (rawClip != null) {
+                            val text = extractText(rawClip)
+                            if (!text.isNullOrEmpty()) return text
+                        }
+                    } catch (_: Throwable) {
+                        cache.clear()
+                    }
+                } else {
+                    cache.clear()
+                }
+            }
+
+            val methods = sortClipboardMethodsByArityDesc(svcClass.methods, "getPrimaryClip")
             for (method in methods) {
                 if (!Modifier.isPublic(method.declaringClass.modifiers)) {
                     runCatching { method.isAccessible = true }
                 }
                 for (pkg in pkgCandidates) {
+                    if (cached != null && cached.first == method && cached.second == pkg) continue
                     val args = buildGetPrimaryClipArgs(method.parameterTypes, pkg, userId, deviceId)
                         ?: break
                     try {
                         // AOSP ClipboardService silently returns null on package mismatch instead of throwing
                         val rawClip = method.invoke(svc, *args) ?: continue
                         val text = extractText(rawClip) ?: continue
-                        if (text.isNotEmpty()) return text
+                        if (text.isNotEmpty()) {
+                            cache?.put(svcClass, method, pkg)
+                            return text
+                        }
                     } catch (_: Throwable) {
                         // Try next package identity or Android API overload
                     }
@@ -163,18 +216,41 @@ class UhidUserService : IUhidService.Stub {
             clip: ClipData?,
             pkgCandidates: Array<String>,
             userId: Int = 0,
-            deviceId: Int = 0
+            deviceId: Int = 0,
+            cache: ClipboardMethodCache? = null
         ): Boolean {
-            val methods = sortClipboardMethodsByArityDesc(svc.javaClass.methods, "setPrimaryClip")
+            val svcClass = svc.javaClass
+            val cached = cache?.get(svcClass)
+            if (cached != null) {
+                val (cachedMethod, cachedPkg) = cached
+                if (!Modifier.isPublic(cachedMethod.declaringClass.modifiers)) {
+                    runCatching { cachedMethod.isAccessible = true }
+                }
+                val cachedArgs = buildSetPrimaryClipArgs(cachedMethod.parameterTypes, clip, cachedPkg, userId, deviceId)
+                if (cachedArgs != null) {
+                    try {
+                        cachedMethod.invoke(svc, *cachedArgs)
+                        return true
+                    } catch (_: Throwable) {
+                        cache.clear()
+                    }
+                } else {
+                    cache.clear()
+                }
+            }
+
+            val methods = sortClipboardMethodsByArityDesc(svcClass.methods, "setPrimaryClip")
             for (method in methods) {
                 if (!Modifier.isPublic(method.declaringClass.modifiers)) {
                     runCatching { method.isAccessible = true }
                 }
                 for (pkg in pkgCandidates) {
+                    if (cached != null && cached.first == method && cached.second == pkg) continue
                     val args = buildSetPrimaryClipArgs(method.parameterTypes, clip, pkg, userId, deviceId)
                         ?: break
                     try {
                         method.invoke(svc, *args)
+                        cache?.put(svcClass, method, pkg)
                         return true
                     } catch (_: Throwable) {
                         // Try next package identity or Android API overload
@@ -191,6 +267,8 @@ class UhidUserService : IUhidService.Stub {
     private var mouseFd: FileDescriptor? = null
     private var keyboardFd: FileDescriptor? = null
     private var clipboardService: Any? = null
+    private val readClipCache = ClipboardMethodCache()
+    private val writeClipCache = ClipboardMethodCache()
     private var lastError: String = ""
 
     // Pre-allocated UHID_INPUT2 packets (guarded by lock) to eliminate hot-path heap churn
@@ -302,7 +380,8 @@ class UhidUserService : IUhidService.Stub {
                 svc = svc,
                 pkgCandidates = pkgCandidates,
                 userId = 0,
-                deviceId = 0
+                deviceId = 0,
+                cache = readClipCache
             ) { rawClip ->
                 val clip = rawClip as? ClipData ?: return@tryReadClipboardFromService null
                 extractTextFromClipData(clip)
@@ -320,7 +399,8 @@ class UhidUserService : IUhidService.Stub {
                 clip = clip,
                 pkgCandidates = clipboardPackageCandidates(),
                 userId = 0,
-                deviceId = 0
+                deviceId = 0,
+                cache = writeClipCache
             )
         }
     }
@@ -366,6 +446,8 @@ class UhidUserService : IUhidService.Stub {
             val alive = (cached as? IInterface)?.asBinder()?.isBinderAlive ?: true
             if (alive) return cached
             clipboardService = null
+            readClipCache.clear()
+            writeClipCache.clear()
         }
         return runCatching {
             val sm = Class.forName("android.os.ServiceManager")

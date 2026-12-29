@@ -125,6 +125,7 @@ class MainActivity : AppCompatActivity() {
         refreshShizukuState()
         updateReceiverUi(ReceiverService.isRunning, ReceiverService.currentStatus)
         updateHostSessionUi()
+        HostSessionService.flushPendingRemoteClipboard(this)
         startDiscovery()
     }
 
@@ -157,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v2.3.0 双平板无缝键鼠"
+            text = "PadLink v2.4.0 双平板无缝键鼠"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
