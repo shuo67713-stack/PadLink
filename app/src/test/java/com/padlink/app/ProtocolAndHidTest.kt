@@ -806,6 +806,21 @@ class ProtocolAndHidTest {
     }
 
     @Test
+    fun continuousEdgeMovesArmOnceAndCancellationAllowsReentry() {
+        val gate = HostEdgeGate()
+        assertTrue(gate.onEdgeHover(true, 1000L))
+        for (ms in 1001L..1100L) assertFalse(gate.onEdgeHover(true, ms))
+        assertFalse(gate.onEdgeHover(false, 1101L))
+        assertTrue(gate.onEdgeHover(true, 1102L))
+        gate.cancelDwell()
+        assertTrue(gate.onEdgeHover(true, 1103L))
+        gate.onCaptureExited(1110L, enteredByEdge = true)
+        assertFalse(gate.onEdgeHover(true, 1120L))
+        gate.cancelDwell()
+        assertFalse(gate.onEdgeHover(true, 1400L))
+    }
+
+    @Test
     fun hostEdgeGateUnlocksImmediatelyAfterExplicitExitForFastBackAndForth() {
         val gate = HostEdgeGate() // default 220ms cooldown
         gate.onCaptureExited(nowMs = 1000L, enteredByEdge = true)

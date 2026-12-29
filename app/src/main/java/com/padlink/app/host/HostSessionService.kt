@@ -61,7 +61,7 @@ class HostSessionService : Service() {
 
         private const val CHANNEL_ID = "padlink_host"
         private const val NOTIF_ID = 1002
-        private const val EDGE_DWELL_MS = 20L
+        private const val EDGE_DWELL_MS = 8L
         private const val RETURN_COOLDOWN_MS = 200L
         private const val PENDING_CLIP_TTL_MS = 3500L
         private const val SOCKET_SO_TIMEOUT_MS = 6500
@@ -203,6 +203,7 @@ class HostSessionService : Service() {
 
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        cancelEdgeTrigger()
         edgeOverlay?.refreshGeometry()
     }
 
@@ -228,6 +229,7 @@ class HostSessionService : Service() {
                 return START_STICKY
             }
             ACTION_SET_EDGE -> {
+                cancelEdgeTrigger()
                 crossingEdge = intent.getByteExtra(EXTRA_EDGE, PadLinkProtocol.EDGE_RIGHT)
                 if (isConnected && !isCapturing) {
                     attachEdgeStripIfAllowed()
@@ -263,12 +265,15 @@ class HostSessionService : Service() {
         return START_STICKY
     }
 
-    private fun handleHostEdgeHover(inEdge: Boolean, yRatio: Float) {
+    private fun cancelEdgeTrigger() {
         mainHandler.removeCallbacks(edgeTriggerRunnable)
-        if (inEdge) {
-            lastEdgeYRatio = yRatio
-        }
+        edgeGate.cancelDwell()
+    }
+
+    private fun handleHostEdgeHover(inEdge: Boolean, yRatio: Float) {
+        if (!inEdge) cancelEdgeTrigger()
         if (!isConnected || isCapturing) return
+        if (inEdge) lastEdgeYRatio = yRatio
         if (edgeGate.onEdgeHover(inEdge, SystemClock.uptimeMillis())) {
             mainHandler.postDelayed(edgeTriggerRunnable, EDGE_DWELL_MS)
         }
@@ -278,15 +283,15 @@ class HostSessionService : Service() {
         if (!isConnected || isCapturing) return
         isCapturing = true
         lastEnteredByEdge = (yRatio != null)
-        mainHandler.removeCallbacks(edgeTriggerRunnable)
-        // Suspend in place (<1ms) instead of removeViewImmediate to eliminate window churn
-        edgeOverlay?.suspend(notifyExit = true)
+        cancelEdgeTrigger()
 
         val receiverReturnEdge = PadLinkProtocol.oppositeEdge(crossingEdge)
         enqueueFrame(
             PadLinkProtocol.MSG_EDGE_ENTER,
             PadLinkProtocol.encodeEdgeEnter(receiverReturnEdge, yRatio)
         )
+        // Let alignment begin while the host updates its windows.
+        edgeOverlay?.suspend(notifyExit = false)
 
         val displayName = targetDisplayName.ifBlank { "另一台平板" }
         val useOverlayCapture = overlayCaptureSupported && Settings.canDrawOverlays(this)

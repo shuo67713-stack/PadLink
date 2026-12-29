@@ -82,26 +82,28 @@ class ReturnEdgeDetector(
  *   or already moved the cursor off the edge before the strip observed a hover.
  */
 class HostEdgeGate(private val returnCooldownMs: Long = 220L) {
+    private var dwellPending = false
     private var cooldownUntilMs: Long = 0L
     private var watchCooldownHover: Boolean = false
     private var requireExitBeforeReenter: Boolean = false
 
     fun onCaptureExited(nowMs: Long, enteredByEdge: Boolean) {
+        dwellPending = false
         cooldownUntilMs = nowMs + returnCooldownMs
         watchCooldownHover = enteredByEdge
         requireExitBeforeReenter = false
     }
 
+    /** True only on the first eligible hover. Moves must not postpone the deadline. */
     fun onEdgeHover(inEdge: Boolean, nowMs: Long): Boolean {
         if (!inEdge) {
             // Once the cursor genuinely exits the edge strip back into the host screen,
             // it can no longer bounce back accidentally; clear cooldown immediately so fast
             // back-and-forth crossings never hit a sticky wall.
-            cooldownUntilMs = 0L
-            watchCooldownHover = false
-            requireExitBeforeReenter = false
+            reset()
             return false
         }
+        if (dwellPending) return false
         if (nowMs < cooldownUntilMs) {
             if (watchCooldownHover) {
                 requireExitBeforeReenter = true
@@ -109,10 +111,14 @@ class HostEdgeGate(private val returnCooldownMs: Long = 220L) {
             return false
         }
         watchCooldownHover = false
-        return !requireExitBeforeReenter
+        dwellPending = !requireExitBeforeReenter
+        return dwellPending
     }
 
+    fun cancelDwell() { dwellPending = false }
+
     fun reset() {
+        dwellPending = false
         cooldownUntilMs = 0L
         watchCooldownHover = false
         requireExitBeforeReenter = false
