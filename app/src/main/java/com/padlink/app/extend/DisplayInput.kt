@@ -1,0 +1,415 @@
+package com.padlink.app.extend
+
+import android.app.ActivityManager.RunningTaskInfo
+import android.content.ComponentName
+import android.content.Context
+import android.content.ServiceConnection
+import android.content.pm.PackageManager
+import android.graphics.Point
+import android.os.Binder
+import android.os.Build
+import android.os.Handler
+import android.os.HandlerThread
+import android.os.IBinder
+import android.os.Looper
+import android.os.SystemClock
+import android.view.Display
+import android.view.InputDevice
+import android.view.InputEvent
+import android.view.KeyCharacterMap
+import android.view.KeyEvent
+import android.view.MotionEvent
+import androidx.annotation.Keep
+import com.padlink.app.BuildConfig
+import com.padlink.app.IDisplayInput
+import rikka.shizuku.Shizuku
+import java.io.Closeable
+import kotlin.system.exitProcess
+
+/** Main-thread capture client. Only moveTask is called on a background thread. */
+class DisplayInput(context: Context, private val display: Display, private val onStatus: (String) -> Unit) : Closeable {
+    private val main = Handler(Looper.getMainLooper())
+    private val thread = HandlerThread("PadLink-input").apply { start() }
+    private val worker = Handler(thread.looper)
+    private val events = Any()
+    private var lastMove: Runnable? = null
+    private var lastButtons = 0
+    private val args = Shizuku.UserServiceArgs(ComponentName(context, DisplayInputService::class.java))
+        .daemon(false).processNameSuffix("display_input").version(BuildConfig.VERSION_CODE)
+    private val id = display.displayId
+    private val name = display.name
+    private var bound = false
+    @Volatile private var closed = false
+    @Volatile private var remote: IDisplayInput? = null
+    val ready: Boolean get() = !closed && remote != null && display.isValid
+    var onReturn: (() -> Unit)? = null
+    var onCursor: ((Float, Float) -> Unit)? = null
+    private var active = false
+    private var left = false
+    private var x = 0f
+    private var y = 0f
+    private val size = Point()
+    private var maxX = 1f
+    private var maxY = 1f
+
+    private fun authorized() = runCatching {
+        Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
+    }.getOrDefault(false)
+
+    private fun fail(reason: String) {
+        main.post {
+            if (!closed) {
+                val returnToHost = active
+                close()
+                if (returnToHost) onReturn?.invoke()
+                onStatus(reason)
+            }
+        }
+    }
+
+    private val timeout = Runnable { if (!ready) fail("扩展屏输入连接超时") }
+    private val dead = Shizuku.OnBinderDeadListener { fail("Shizuku 已断开，扩展屏输入停止") }
+    private val connection = object : ServiceConnection {
+        override fun onServiceDisconnected(component: ComponentName?) = fail("扩展屏输入服务已断开")
+        override fun onServiceConnected(component: ComponentName?, binder: IBinder?) {
+            if (closed) return
+            val service = IDisplayInput.Stub.asInterface(binder) ?: return fail("扩展屏输入服务无效")
+            worker.post {
+                val ok = runCatching { !closed && authorized() && display.isValid && service.attach(id, name) }
+                    .getOrDefault(false)
+                if (!ok) return@post fail("无法验证扩展屏或系统不支持指定屏幕输入")
+                main.post {
+                    if (!closed) {
+                        main.removeCallbacks(timeout)
+                        remote = service
+                        onStatus("扩展屏键鼠已就绪")
+                    }
+                }
+            }
+        }
+    }
+
+    /** The UI owns permission requests. Never prompt or change device settings here. */
+    fun connect() {
+        if (closed || bound) return
+        if (Build.VERSION.SDK_INT < 29 || id <= 0 || !display.isValid || !name.startsWith("PadLink-")) {
+            return fail("需要 Android 10 以上及有效的 PadLink 扩展屏")
+        }
+        if (!authorized()) return fail("请先启动 Shizuku 并授权 PadLink")
+        runCatching {
+            bound = true
+            Shizuku.addBinderDeadListener(dead)
+            main.postDelayed(timeout, 12_000)
+            Shizuku.bindUserService(args, connection)
+        }.onFailure { fail("无法绑定 Shizuku 扩展屏输入服务") }
+    }
+
+    private fun send(moveButtons: Int? = null, call: (IDisplayInput) -> Boolean) {
+        val service = remote ?: return
+        val action = Runnable {
+            if (!closed && !runCatching { authorized() && call(service) }.getOrDefault(false)) {
+                worker.removeCallbacksAndMessages(events)
+                fail("扩展屏输入被拒绝，已停止控制")
+            }
+        }
+        // Movement has already been accumulated into absolute coordinates. Only replace
+        // adjacent unsent moves; never reorder them across buttons, scroll or keys.
+        if (moveButtons != null && moveButtons == lastButtons) lastMove?.let { worker.removeCallbacks(it) }
+        lastMove = if (moveButtons == null) null else action
+        if (moveButtons != null) lastButtons = moveButtons
+        worker.postAtTime(action, events, SystemClock.uptimeMillis())
+    }
+
+    /** left = leaving the host through its left edge, hence arriving on the right. */
+    @Suppress("DEPRECATION")
+    fun enter(left: Boolean, yRatio: Float) {
+        if (!ready || !yRatio.isFinite()) {
+            onReturn?.invoke()
+            return
+        }
+        if (active) release()
+        display.getRealSize(size)
+        if (size.x < 2 || size.y < 2) {
+            onReturn?.invoke()
+            return fail("扩展屏尺寸无效")
+        }
+        maxX = size.x - 1f
+        maxY = size.y - 1f
+        this.left = left
+        x = if (left) maxX else 0f
+        y = maxY * yRatio.coerceIn(0f, 1f)
+        active = true
+        send { it.enter() }
+        onCursor?.invoke(x / maxX, y / maxY)
+    }
+
+    private fun capturing(): Boolean {
+        if (!active) return false
+        if (ready) return true
+        fail("扩展屏已失效，已停止控制")
+        return false
+    }
+
+    fun pointer(event: MotionEvent): Boolean {
+        if (!capturing() || event.pointerCount != 1) return false
+        if (!event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE) && !event.isFromSource(InputDevice.SOURCE_MOUSE)) return false
+        if (event.actionMasked == MotionEvent.ACTION_CANCEL) {
+            release()
+            onReturn?.invoke()
+            return true
+        }
+        val scroll = event.actionMasked == MotionEvent.ACTION_SCROLL
+        fun sum(axis: Int): Float {
+            var value = event.getAxisValue(axis)
+            for (i in 0 until event.historySize) value += event.getHistoricalAxisValue(axis, i)
+            return value
+        }
+        val buttons = event.buttonState and MOUSE_BUTTONS
+        val move = event.actionMasked == MotionEvent.ACTION_MOVE || event.actionMasked == MotionEvent.ACTION_HOVER_MOVE
+        if (move) {
+            val relative = event.isFromSource(InputDevice.SOURCE_MOUSE_RELATIVE)
+            val dx = sum(if (relative) MotionEvent.AXIS_X else MotionEvent.AXIS_RELATIVE_X)
+            val dy = sum(if (relative) MotionEvent.AXIS_Y else MotionEvent.AXIS_RELATIVE_Y)
+            if (!dx.isFinite() || !dy.isFinite()) return false
+            val next = x + dx
+            if (buttons == 0 && (if (left) next > maxX else next < 0f)) {
+                release()
+                onReturn?.invoke()
+                return true
+            }
+            x = next.coerceIn(0f, maxX)
+            y = (y + dy).coerceIn(0f, maxY)
+            onCursor?.invoke(x / maxX, y / maxY)
+        }
+        val nx = x / maxX
+        val ny = y / maxY
+        val h = if (scroll) sum(MotionEvent.AXIS_HSCROLL) else 0f
+        val v = if (scroll) sum(MotionEvent.AXIS_VSCROLL) else 0f
+        val meta = event.metaState
+        send(if (move) buttons else null) { it.pointer(nx, ny, buttons, h, v, meta) }
+        return true
+    }
+
+    fun key(event: KeyEvent): Boolean {
+        if (!capturing() || !textKey(event.keyCode)) return false
+        val action = event.action
+        val code = event.keyCode
+        val repeat = event.repeatCount
+        val meta = event.metaState
+        if (action == KeyEvent.ACTION_DOWN || action == KeyEvent.ACTION_UP) {
+            send { it.key(action, code, repeat, meta) }
+        }
+        return true
+    }
+
+    fun moveTask(packageName: String, restore: Boolean): Boolean = ready && authorized() &&
+        runCatching { remote?.moveTask(packageName, restore) == true }.getOrDefault(false)
+
+    fun release() {
+        active = false
+        lastMove = null
+        worker.removeCallbacksAndMessages(events)
+        val service = remote ?: return
+        worker.post { runCatching { service.release() }.onFailure { fail("扩展屏输入服务已断开") } }
+    }
+
+    override fun close() {
+        if (closed) return
+        closed = true
+        main.removeCallbacks(timeout)
+        release()
+        remote = null
+        if (bound) {
+            runCatching { Shizuku.removeBinderDeadListener(dead) }
+            worker.post { runCatching { Shizuku.unbindUserService(args, connection, true) } }
+        }
+        thread.quitSafely()
+    }
+}
+
+private const val MOUSE_BUTTONS = 7 // primary, secondary, tertiary; never synthesize global navigation
+private fun textKey(code: Int) = when (code) {
+    in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_POUND,
+    in KeyEvent.KEYCODE_DPAD_UP..KeyEvent.KEYCODE_DPAD_CENTER,
+    in KeyEvent.KEYCODE_A..KeyEvent.KEYCODE_SPACE,
+    in KeyEvent.KEYCODE_ENTER..KeyEvent.KEYCODE_AT,
+    in KeyEvent.KEYCODE_PAGE_UP..KeyEvent.KEYCODE_PAGE_DOWN,
+    in KeyEvent.KEYCODE_ESCAPE..KeyEvent.KEYCODE_CAPS_LOCK,
+    in KeyEvent.KEYCODE_MOVE_HOME..KeyEvent.KEYCODE_INSERT,
+    in KeyEvent.KEYCODE_F1..KeyEvent.KEYCODE_NUMPAD_RIGHT_PAREN,
+    KeyEvent.KEYCODE_PLUS, KeyEvent.KEYCODE_COPY, KeyEvent.KEYCODE_CUT, KeyEvent.KEYCODE_PASTE -> true
+    else -> false
+}
+
+/** Shell-only Binder APIs. No default-display fallback, including for cancellation. */
+@Keep
+class DisplayInputService : IDisplayInput.Stub() {
+    private fun systemService(name: String, type: String): Any {
+        val binder = Class.forName("android.os.ServiceManager").getMethod("getService", String::class.java).invoke(null, name)
+        return Class.forName("$type\$Stub").getMethod("asInterface", IBinder::class.java).invoke(null, binder)!!
+    }
+    private val displays by lazy { systemService("display", "android.hardware.display.IDisplayManager") }
+    private val input by lazy { systemService("input", "android.hardware.input.IInputManager") }
+    private val infoMethod by lazy { Class.forName("android.hardware.display.IDisplayManager").getMethod("getDisplayInfo", Integer.TYPE) }
+    private val injectMethod by lazy { Class.forName("android.hardware.input.IInputManager").getMethod("injectInputEvent", InputEvent::class.java, Integer.TYPE) }
+    private val setDisplay by lazy { InputEvent::class.java.getMethod("setDisplayId", Integer.TYPE) }
+    private val getDisplay by lazy { InputEvent::class.java.getMethod("getDisplayId") }
+    private val actionButton by lazy { MotionEvent::class.java.getMethod("setActionButton", Integer.TYPE) }
+    private var uid = -1
+    private var id = -1
+    private var name = ""
+    private var unique = ""
+    private var active = false
+    private var buttons = 0
+    private var downTime = 0L
+    private var px = 0f
+    private var py = 0f
+    private val keys = mutableMapOf<Int, Long>()
+
+    private fun Any.field(key: String) = javaClass.getField(key).get(this)
+    private fun checkedDisplay(): Any {
+        check(id > Display.DEFAULT_DISPLAY && uid == Binder.getCallingUid())
+        val info = checkNotNull(infoMethod.invoke(displays, id))
+        check(info.field("type") == 5 && info.field("ownerUid") == uid &&
+            info.field("ownerPackageName") == BuildConfig.APPLICATION_ID && info.field("name") == name)
+        val current = info.field("uniqueId") as String
+        check(current.isNotBlank() && (unique.isEmpty() || unique == current))
+        return info
+    }
+
+    @Synchronized override fun attach(displayId: Int, displayName: String?): Boolean = runCatching {
+        val caller = Binder.getCallingUid()
+        check(Build.VERSION.SDK_INT >= 29 && (uid < 0 || uid == caller) && !active)
+        check(displayId > 0 && displayName != null && displayName.startsWith("PadLink-") && displayName.length > 8)
+        uid = caller
+        id = displayId
+        name = displayName
+        unique = ""
+        unique = checkedDisplay().field("uniqueId") as String
+        input; injectMethod; setDisplay; getDisplay; actionButton
+        true
+    }.getOrElse { id = -1; false }
+
+    @Synchronized override fun enter(): Boolean = runCatching {
+        checkedDisplay()
+        check(!active)
+        active = true
+        true
+    }.getOrDefault(false)
+
+    private fun inject(event: InputEvent) {
+        check(active && id > 0)
+        setDisplay.invoke(event, id)
+        check(getDisplay.invoke(event) == id)
+        checkedDisplay()
+        check(injectMethod.invoke(input, event, 0) == true)
+    }
+
+    private fun mouse(action: Int, meta: Int = 0, button: Int = 0, h: Float = 0f, v: Float = 0f) {
+        val now = SystemClock.uptimeMillis()
+        val props = MotionEvent.PointerProperties().apply { id = 0; toolType = MotionEvent.TOOL_TYPE_MOUSE }
+        val coords = MotionEvent.PointerCoords().apply {
+            x = px; y = py; pressure = if (buttons == 0) 0f else 1f
+            setAxisValue(MotionEvent.AXIS_HSCROLL, h)
+            setAxisValue(MotionEvent.AXIS_VSCROLL, v)
+        }
+        val event = MotionEvent.obtain(if (downTime == 0L) now else downTime, now, action, 1,
+            arrayOf(props), arrayOf(coords), meta, buttons, 1f, 1f, 0, 0, InputDevice.SOURCE_MOUSE, 0)
+        try {
+            if (button != 0) actionButton.invoke(event, button)
+            inject(event)
+        } finally { event.recycle() }
+    }
+
+    @Synchronized override fun pointer(x: Float, y: Float, state: Int, h: Float, v: Float, meta: Int): Boolean = runCatching {
+        check(active && state in 0..MOUSE_BUTTONS && x in 0f..1f && y in 0f..1f && h.isFinite() && v.isFinite())
+        val info = checkedDisplay()
+        px = x * ((info.field("logicalWidth") as Int) - 1)
+        py = y * ((info.field("logicalHeight") as Int) - 1)
+        val old = buttons
+        if (old == 0 && state != 0) {
+            downTime = SystemClock.uptimeMillis()
+            buttons = state
+            mouse(MotionEvent.ACTION_DOWN, meta)
+        }
+        buttons = state
+        for (bit in intArrayOf(1, 2, 4)) {
+            if ((old xor state) and bit != 0) {
+                mouse(if (state and bit != 0) MotionEvent.ACTION_BUTTON_PRESS else MotionEvent.ACTION_BUTTON_RELEASE, meta, bit)
+            }
+        }
+        if (old != 0 && state == 0) {
+            mouse(MotionEvent.ACTION_UP, meta)
+            downTime = 0L
+        }
+        if (h != 0f || v != 0f) mouse(MotionEvent.ACTION_SCROLL, meta, h = h, v = v)
+        else if (old == state) mouse(if (state == 0) MotionEvent.ACTION_HOVER_MOVE else MotionEvent.ACTION_MOVE, meta)
+        true
+    }.getOrDefault(false)
+
+    private fun keyboard(code: Int, down: Long, action: Int, repeat: Int, meta: Int, flags: Int = 0) {
+        inject(KeyEvent(down, SystemClock.uptimeMillis(), action, code, repeat, meta,
+            KeyCharacterMap.VIRTUAL_KEYBOARD, 0, flags, InputDevice.SOURCE_KEYBOARD))
+    }
+
+    @Synchronized override fun key(action: Int, code: Int, repeat: Int, meta: Int): Boolean = runCatching {
+        check(active && textKey(code) && uid == Binder.getCallingUid())
+        when (action) {
+            KeyEvent.ACTION_DOWN -> keyboard(code, keys.getOrPut(code) { SystemClock.uptimeMillis() }, action, repeat, meta)
+            KeyEvent.ACTION_UP -> keys[code]?.let { keyboard(code, it, action, 0, meta); keys.remove(code) }
+            else -> return false
+        }
+        true
+    }.getOrDefault(false)
+
+    @Synchronized override fun release() {
+        if (uid != Binder.getCallingUid()) return
+        if (active && downTime != 0L) runCatching { mouse(MotionEvent.ACTION_CANCEL) }
+        keys.forEach { (code, down) -> runCatching { keyboard(code, down, KeyEvent.ACTION_UP, 0, 0, KeyEvent.FLAG_CANCELED) } }
+        keys.clear()
+        buttons = 0
+        downTime = 0L
+        active = false
+    }
+
+    /** Only move an existing, unambiguous, single-task root. Never launch an app as fallback. */
+    @Synchronized override fun moveTask(packageName: String?, restore: Boolean): Boolean = runCatching {
+        checkedDisplay()
+        check(!packageName.isNullOrBlank() && packageName != BuildConfig.APPLICATION_ID)
+        val api = Class.forName("android.app.IActivityTaskManager")
+        val atm = systemService("activity_task", api.name)
+        val user = Binder.getCallingUserHandle()
+        val userId = user.javaClass.getMethod("getIdentifier").invoke(user)
+        val getTasks = api.methods.first { it.name == "getTasks" && it.parameterCount in 1..4 }
+        fun tasks(): List<RunningTaskInfo> {
+            val result = when (getTasks.parameterCount) {
+                1 -> getTasks.invoke(atm, 100)
+                2 -> getTasks.invoke(atm, 100, false)
+                3 -> getTasks.invoke(atm, 100, false, false)
+                else -> getTasks.invoke(atm, 100, false, false, Display.INVALID_DISPLAY)
+            }
+            return (result as List<*>).filterIsInstance<RunningTaskInfo>().filter {
+                it.baseActivity?.packageName == packageName && it.topActivity?.packageName == packageName &&
+                    it.field("userId") == userId
+            }
+        }
+        val source = if (restore) id else Display.DEFAULT_DISPLAY
+        val target = if (restore) Display.DEFAULT_DISPLAY else id
+        val task = tasks().singleOrNull { it.field("displayId") == source } ?: return false
+        val modern = Build.VERSION.SDK_INT >= 31
+        val list = if (modern) "getAllRootTaskInfos" else "getAllStackInfos"
+        val roots = api.getMethod(list).invoke(atm) as List<*>
+        val root = roots.filterNotNull().single { root ->
+            val children = root.field(if (modern) "childTaskIds" else "taskIds") as IntArray
+            children.singleOrNull() == task.taskId && root.field("displayId") == task.field("displayId")
+        }
+        val rootId = root.field(if (modern) "taskId" else "stackId") as Int
+        val move = if (modern) "moveRootTaskToDisplay" else "moveStackToDisplay"
+        val method = api.getMethod(move, Integer.TYPE, Integer.TYPE)
+        checkedDisplay()
+        method.invoke(atm, rootId, target)
+        tasks().any { it.taskId == task.taskId && it.field("displayId") == target }
+    }.getOrDefault(false)
+
+    override fun destroy(): Unit = exitProcess(0)
+}

@@ -17,6 +17,10 @@
 
     <queries>
         <package android:name="moe.shizuku.privileged.api" />
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
     </queries>
 
     <application
@@ -34,6 +38,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <activity android:name=".extend.DeskActivity" android:exported="false" android:launchMode="singleTop" />
+        <activity android:name=".extend.ViewerActivity" android:exported="false" android:screenOrientation="sensorLandscape" />
+        <activity android:name=".extend.DeskHome" android:exported="false" android:excludeFromRecents="true" android:taskAffinity="com.padlink.app.desktop" />
+        <service android:name=".extend.DeskService" android:exported="false" android:foregroundServiceType="specialUse">
+            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="User initiated independent second display and local hardware encoding" />
+        </service>
 
         <activity
             android:name=".host.HostControlActivity"

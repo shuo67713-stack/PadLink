@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v2.5.0 双平板无缝键鼠"
+            text = "PadLink v3.0.0 双平板协同"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
@@ -169,6 +169,10 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, 10, 0, 22)
         }
         root.addView(infoText)
+        root.addView(Button(this).apply {
+            text = "无线扩展桌面 · 最高 120 Hz"
+            setOnClickListener { startActivity(Intent(this@MainActivity, com.padlink.app.extend.DeskActivity::class.java)) }
+        })
 
         // Overlay permission banner (enables Apple Universal Control edge-crossing without blocking screen)
         val overlayCard = makeCard("苹果式边缘划屏（悬浮窗权限）")
@@ -534,6 +538,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startReceiverService() {
+        if (com.padlink.app.extend.DeskService.current != null) {
+            Toast.makeText(this, "请先停止无线扩展桌面", Toast.LENGTH_SHORT).show()
+            return
+        }
         val intent = Intent(this, ReceiverService::class.java)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             startForegroundService(intent)
@@ -618,6 +626,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun startHostSession(ips: List<String>, port: Int, name: String) {
+        if (com.padlink.app.extend.DeskService.current != null) {
+            Toast.makeText(this, "请先停止无线扩展桌面", Toast.LENGTH_SHORT).show()
+            return
+        }
         val clean = ArrayList(ips.map { it.trim() }.filter { it.isNotEmpty() }.distinct())
         if (clean.isEmpty()) return
 
