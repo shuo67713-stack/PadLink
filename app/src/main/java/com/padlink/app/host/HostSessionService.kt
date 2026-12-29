@@ -16,6 +16,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.Process
 import android.os.SystemClock
 import android.provider.Settings
 import android.widget.Toast
@@ -61,12 +62,13 @@ class HostSessionService : Service() {
 
         private const val CHANNEL_ID = "padlink_host"
         private const val NOTIF_ID = 1002
-        private const val EDGE_DWELL_MS = 25L
-        private const val RETURN_COOLDOWN_MS = 220L
+        private const val EDGE_DWELL_MS = 20L
+        private const val RETURN_COOLDOWN_MS = 200L
         private const val PENDING_CLIP_TTL_MS = 3500L
         private const val SOCKET_SO_TIMEOUT_MS = 6500
-        private const val MAX_RECONNECT_ATTEMPTS = 3
-        private const val RECONNECT_BACKOFF_MS = 1500L
+        private const val MAX_WRITE_BATCH_FRAMES = 32
+        private const val SOCKET_LOW_LATENCY_TOS = 0xB8 // DSCP EF (WMM AC_VO / low-delay interactive)
+        private val RECONNECT_BACKOFFS_MS = longArrayOf(600L, 1000L, 1500L, 2000L, 2500L, 3000L)
 
         internal const val CAPTURE_LAUNCH_FLAGS =
             Intent.FLAG_ACTIVITY_NEW_TASK or
@@ -75,6 +77,31 @@ class HostSessionService : Service() {
                 Intent.FLAG_ACTIVITY_NO_ANIMATION
 
         private val POISON_FRAME = PadLinkProtocol.Frame(0.toByte(), ByteArray(0))
+
+        /**
+         * Coalesces consecutive MSG_MOUSE frames in [frames] that share the same button mask
+         * (without overflowing HID axis ranges), collapsing Wi-Fi jitter bursts into a single
+         * zero-lag packet while preserving exact click/release boundaries and ordering.
+         */
+        internal fun coalesceFrameBatch(
+            frames: List<PadLinkProtocol.Frame>,
+            outBatch: MutableList<PadLinkProtocol.Frame>
+        ) {
+            outBatch.clear()
+            for (frame in frames) {
+                if (frame.type == PadLinkProtocol.MSG_MOUSE && outBatch.isNotEmpty()) {
+                    val prev = outBatch[outBatch.size - 1]
+                    if (prev.type == PadLinkProtocol.MSG_MOUSE) {
+                        val merged = PadLinkProtocol.tryCoalesceMouseReports(prev.payload, frame.payload)
+                        if (merged != null) {
+                            outBatch[outBatch.size - 1] = PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, merged)
+                            continue
+                        }
+                    }
+                }
+                outBatch.add(frame)
+            }
+        }
 
         @Volatile
         var instance: HostSessionService? = null
@@ -102,6 +129,10 @@ class HostSessionService : Service() {
 
         @Volatile
         var lastRttMs: Double = -1.0
+            private set
+
+        @Volatile
+        var captureModeLabel: String = "待连线"
             private set
 
         @Volatile
@@ -184,7 +215,10 @@ class HostSessionService : Service() {
         val prefs = getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
         pointerSensitivity = prefs.getFloat(KEY_SENSITIVITY, 1.0f).coerceIn(0.25f, 4.0f)
         naturalScroll = prefs.getBoolean(KEY_NATURAL_SCROLL, false)
-        edgeOverlay = EdgeTriggerOverlay(this) { inEdge, yRatio ->
+        edgeOverlay = EdgeTriggerOverlay(
+            context = this,
+            stripWidthDp = EdgeTriggerOverlay.DEFAULT_HOST_STRIP_WIDTH_DP
+        ) { inEdge, yRatio ->
             if (Looper.myLooper() == Looper.getMainLooper()) {
                 handleHostEdgeHover(inEdge, yRatio)
             } else {
@@ -292,22 +326,26 @@ class HostSessionService : Service() {
                 captureOverlay?.deactivate(fromRemoteReturn = true)
             }
             if (captureOverlay?.activate(displayName, crossingEdge) == true) {
+                captureModeLabel = captureOverlay?.currentTierLabel() ?: "无打断悬浮捕获"
                 notifyUi()
                 return
             }
             onRemoteReturnRequested = null
         }
 
+        captureModeLabel = "Activity 兼容捕获"
         launchActivityCapture()
         notifyUi()
     }
 
     private fun fallbackToActivityCapture() {
         overlayCaptureSupported = false
+        captureModeLabel = "Activity 兼容捕获"
         captureOverlay?.detach()
         if (isConnected && isCapturing) {
             launchActivityCapture()
         }
+        notifyUi()
     }
 
     private fun launchActivityCapture() {
@@ -346,15 +384,22 @@ class HostSessionService : Service() {
             edgeOverlay?.show(crossingEdge)
             if (overlayCaptureSupported) {
                 captureOverlay?.attach()
+                captureModeLabel = captureOverlay?.currentTierLabel() ?: "极速无遮挡悬浮捕获"
+            } else {
+                captureModeLabel = "Activity 兼容捕获"
             }
+        } else {
+            captureModeLabel = "Activity 兼容捕获（未开悬浮窗）"
         }
     }
 
     private fun startNetworkLoop(ips: List<String>, port: Int, name: String) {
         running.set(true)
         netThread = Thread({
+            runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
             var everConnected = false
             var reconnectAttempt = 0
+            val maxReconnects = RECONNECT_BACKOFFS_MS.size
 
             while (running.get()) {
                 sendQueue.clear()
@@ -367,6 +412,7 @@ class HostSessionService : Service() {
                     try {
                         val s = Socket()
                         s.tcpNoDelay = true
+                        runCatching { s.trafficClass = SOCKET_LOW_LATENCY_TOS }
                         s.connect(InetSocketAddress(ip, port), 2500)
                         s.soTimeout = SOCKET_SO_TIMEOUT_MS
                         connectedSocket = s
@@ -378,15 +424,16 @@ class HostSessionService : Service() {
                 }
 
                 if (connectedSocket == null || !running.get()) {
-                    if (everConnected && running.get() && reconnectAttempt < MAX_RECONNECT_ATTEMPTS) {
+                    if (everConnected && running.get() && reconnectAttempt < maxReconnects) {
+                        val backoffMs = RECONNECT_BACKOFFS_MS[reconnectAttempt]
                         reconnectAttempt++
-                        currentStatus = "网络抖动，正在自动重连 $name ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS)..."
+                        currentStatus = "网络抖动，正在自动重连 $name ($reconnectAttempt/$maxReconnects)..."
                         mainHandler.post {
                             updateNotification(currentStatus)
                             notifyUi()
                         }
                         try {
-                            Thread.sleep(RECONNECT_BACKOFF_MS)
+                            Thread.sleep(backoffMs)
                         } catch (_: InterruptedException) {
                             break
                         }
@@ -441,8 +488,7 @@ class HostSessionService : Service() {
 
                 if (!running.get()) break
 
-                reconnectAttempt++
-                if (reconnectAttempt > MAX_RECONNECT_ATTEMPTS) {
+                if (reconnectAttempt >= maxReconnects) {
                     currentStatus = "连接已断开"
                     mainHandler.post {
                         Toast.makeText(this, "与被控平板连接已断开", Toast.LENGTH_SHORT).show()
@@ -452,19 +498,22 @@ class HostSessionService : Service() {
                     return@Thread
                 }
 
-                currentStatus = "连接中断，正在自动重连 $name ($reconnectAttempt/$MAX_RECONNECT_ATTEMPTS)..."
+                val backoffMs = RECONNECT_BACKOFFS_MS[reconnectAttempt]
+                reconnectAttempt++
+                currentStatus = "连接中断，正在自动重连 $name ($reconnectAttempt/$maxReconnects)..."
                 mainHandler.post {
                     updateNotification(currentStatus)
                     notifyUi()
                 }
                 try {
-                    Thread.sleep(RECONNECT_BACKOFF_MS)
+                    Thread.sleep(backoffMs)
                 } catch (_: InterruptedException) {
                     break
                 }
             }
         }, "PadLink-HostNet").apply {
             isDaemon = true
+            priority = Thread.MAX_PRIORITY
             start()
         }
     }
@@ -477,6 +526,7 @@ class HostSessionService : Service() {
             val input = DataInputStream(BufferedInputStream(connectedSocket.getInputStream(), 1024))
 
             val reader = Thread({
+                runCatching { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY) }
                 try {
                     while (running.get() && sessionAlive.get() && !connectedSocket.isClosed) {
                         val frame = PadLinkProtocol.readFrame(input)
@@ -522,6 +572,7 @@ class HostSessionService : Service() {
                 }
             }, "PadLink-HostReader").apply {
                 isDaemon = true
+                priority = Thread.MAX_PRIORITY
                 start()
             }
 
@@ -544,10 +595,28 @@ class HostSessionService : Service() {
                 start()
             }
 
+            val rawBatch = ArrayList<PadLinkProtocol.Frame>(MAX_WRITE_BATCH_FRAMES)
+            val coalescedBatch = ArrayList<PadLinkProtocol.Frame>(MAX_WRITE_BATCH_FRAMES)
             while (running.get() && sessionAlive.get()) {
-                val frame = sendQueue.take()
-                if (frame === POISON_FRAME) break
-                PadLinkProtocol.writeFrame(out, frame.type, frame.payload)
+                val first = sendQueue.take()
+                if (first === POISON_FRAME) break
+                rawBatch.clear()
+                rawBatch.add(first)
+                var sawPoison = false
+                while (rawBatch.size < MAX_WRITE_BATCH_FRAMES) {
+                    val next = sendQueue.poll() ?: break
+                    if (next === POISON_FRAME) {
+                        sawPoison = true
+                        break
+                    }
+                    rawBatch.add(next)
+                }
+                coalesceFrameBatch(rawBatch, coalescedBatch)
+                for (f in coalescedBatch) {
+                    PadLinkProtocol.writeFrameNoFlush(out, f.type, f.payload)
+                }
+                out.flush()
+                if (sawPoison) break
             }
 
             sessionAlive.set(false)
@@ -654,6 +723,7 @@ class HostSessionService : Service() {
         isRunning = false
         currentStatus = "未连接"
         lastRttMs = -1.0
+        captureModeLabel = "待连线"
         targetDisplayName = ""
         instance = null
         mainHandler.post {

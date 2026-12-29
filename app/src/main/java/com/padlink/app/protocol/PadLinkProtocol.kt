@@ -145,13 +145,61 @@ object PadLinkProtocol {
     data class EdgeEnterPayload(val returnEdge: Byte, val yRatio: Float?)
 
     fun writeFrame(out: DataOutputStream, type: Byte, payload: ByteArray) {
+        writeFrameNoFlush(out, type, payload)
+        out.flush()
+    }
+
+    fun writeFrameNoFlush(out: DataOutputStream, type: Byte, payload: ByteArray) {
         require(payload.size <= MAX_PAYLOAD_SIZE) { "Payload too large: ${payload.size}" }
         out.writeByte(type.toInt())
         out.writeShort(payload.size)
         if (payload.isNotEmpty()) {
             out.write(payload)
         }
-        out.flush()
+    }
+
+    /**
+     * Losslessly merges two consecutive 7-byte HID mouse reports when their button masks are
+     * identical and the summed axes fit within HID limits (int16 dx/dy, int8 vscroll/hscroll).
+     * Never merges across button transitions so click/release coordinates remain exact.
+     * Returns null when the two reports must stay separate.
+     */
+    fun tryCoalesceMouseReports(first: ByteArray, second: ByteArray): ByteArray? {
+        if (first.size != MOUSE_REPORT_SIZE || second.size != MOUSE_REPORT_SIZE) return null
+        val btn1 = decodeMouseButtons(first)
+        val btn2 = decodeMouseButtons(second)
+        if (btn1 != btn2) return null
+
+        val dx = decodeMouseDx(first) + decodeMouseDx(second)
+        val dy = decodeMouseDy(first) + decodeMouseDy(second)
+        val vs = first[5].toInt() + second[5].toInt()
+        val hs = first[6].toInt() + second[6].toInt()
+
+        if (dx !in -32767..32767 || dy !in -32767..32767 || vs !in -127..127 || hs !in -127..127) {
+            return null
+        }
+        return encodeMouseReport(btn1, dx, dy, vs, hs)
+    }
+
+    /**
+     * Returns true when an 8-byte HID keyboard report represents Ctrl+C or Ctrl+X (without Alt/GUI),
+     * used on the receiver to trigger an immediate low-latency clipboard pre-sync.
+     */
+    fun isCopyOrCutKeyboardReport(report: ByteArray): Boolean {
+        if (report.size != KEYBOARD_REPORT_SIZE) return false
+        val mods = report[0].toInt() and 0xFF
+        val hasCtrl = (mods and (HidKeyMapper.MOD_LEFT_CTRL or HidKeyMapper.MOD_RIGHT_CTRL)) != 0
+        val hasOtherDisallowed = (mods and (
+            HidKeyMapper.MOD_LEFT_ALT or HidKeyMapper.MOD_RIGHT_ALT or
+                HidKeyMapper.MOD_LEFT_GUI or HidKeyMapper.MOD_RIGHT_GUI
+            )) != 0
+        if (!hasCtrl || hasOtherDisallowed) return false
+        for (i in 2 until KEYBOARD_REPORT_SIZE) {
+            val usage = report[i].toInt() and 0xFF
+            // HID Usage Page 0x07: 'C' = 0x06, 'X' = 0x1B
+            if (usage == 0x06 || usage == 0x1B) return true
+        }
+        return false
     }
 
     fun readFrame(input: DataInputStream): Frame {

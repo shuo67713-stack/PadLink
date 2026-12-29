@@ -16,31 +16,40 @@ import android.view.View
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.TextView
+import android.widget.Toast
 import com.padlink.app.protocol.InputDeviceFilter
 import com.padlink.app.protocol.PadLinkProtocol
 
 /**
- * Zero-Activity persistent TYPE_APPLICATION_OVERLAY pointer & keyboard capture engine.
+ * 3-tier zero-Activity persistent TYPE_APPLICATION_OVERLAY pointer & keyboard capture engine:
  *
- * Unlike launching a transparent Activity (which triggers onPause/onResume on the user's active
- * host app, pauses videos/games, disrupts split-screen/IME, and incurs ~150-350ms task launch
- * hitch on every crossing), this overlay stays mounted in WindowManager in an invisible 0x0
- * non-focusable/non-touchable idle state and flips to focusable capture via a single
- * updateViewLayout() call (~5-15ms, zero Activity lifecycle disruption).
- *
- * Self-verifying safety: if a ROM/device does not grant pointer capture to an overlay window
- * within [FIRST_PROBE_TIMEOUT_MS] on first activation, it cleanly deactivates and invokes
- * [onFallbackToActivity] so [HostSessionService] transparently falls back to [HostControlActivity].
+ * - Tier 1 (Slim Edge Overlay, default): mounts a tiny 3dp x MATCH_PARENT edge strip with
+ *   FLAG_NOT_TOUCH_MODAL | FLAG_WATCH_OUTSIDE_TOUCH | FLAG_ALT_FOCUSABLE_IM.
+ *   Benefits: ~10KB surface instead of ~24MB fullscreen transparent layer, zero Activity
+ *   onPause/onResume, zero SurfaceFlinger fullscreen overdraw, AND touching the host screen
+ *   passes straight through to the host app on the VERY FIRST tap while instantly releasing
+ *   pointer capture back to the host.
+ * - Tier 2 (Fullscreen Transparent Overlay): if a ROM requires a larger window for pointer
+ *   capture, seamlessly upgrades in-place to fullscreen overlay (still zero Activity hitch).
+ * - Tier 3 (Activity Fallback): if a ROM denies overlay pointer capture altogether, invokes
+ *   [onFallbackToActivity] so [HostSessionService] transparently falls back to [HostControlActivity].
  */
 class HostCaptureOverlay(
     private val context: Context,
     private val onCaptureExited: () -> Unit,
     private val onFallbackToActivity: () -> Unit
 ) {
+    enum class CaptureTier(val label: String) {
+        SLIM_EDGE("极速无遮挡悬浮捕获"),
+        FULLSCREEN_OVERLAY("无打断悬浮捕获")
+    }
+
     companion object {
-        private const val CAPTURE_RETRY_MS = 80L
-        private const val FIRST_PROBE_TIMEOUT_MS = 380L
+        private const val CAPTURE_RETRY_MS = 65L
+        private const val SLIM_PROBE_TIMEOUT_MS = 320L
+        private const val FULLSCREEN_PROBE_TIMEOUT_MS = 360L
         private const val CONFIRMED_TIMEOUT_MS = 1200L
+        private const val SLIM_STRIP_WIDTH_DP = 3f
     }
 
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
@@ -55,19 +64,31 @@ class HostCaptureOverlay(
     private var everFocused = false
     private var everCaptured = false
     private var hostClipSynced = false
-    private var confirmedSupported = false
+
+    private var currentTier: CaptureTier = CaptureTier.SLIM_EDGE
+    private var slimSupportedConfirmed = false
+    private var slimRejected = false
+    private var fullscreenSupportedConfirmed = false
+    private var currentCrossingEdge: Byte = PadLinkProtocol.EDGE_RIGHT
 
     private val inputForwarder = HostInputForwarder(
         context = context,
         isActive = { active },
         onExitRequested = { deactivate(fromRemoteReturn = false) },
-        onFeedbackMessage = { msg -> flashPillMessage(msg) }
+        onFeedbackMessage = { msg -> showFeedbackMessage(msg) }
     )
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
-        override fun onInputDeviceAdded(deviceId: Int) = Unit
-        override fun onInputDeviceChanged(deviceId: Int) = Unit
+        override fun onInputDeviceAdded(deviceId: Int) {
+            inputForwarder.invalidateDeviceCache()
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {
+            inputForwarder.invalidateDeviceCache()
+        }
+
         override fun onInputDeviceRemoved(deviceId: Int) {
+            inputForwarder.invalidateDeviceCache()
             if (active && HostSessionService.isConnected) {
                 inputForwarder.sendReleaseAll()
             }
@@ -84,11 +105,18 @@ class HostCaptureOverlay(
 
     private val captureTimeoutRunnable = Runnable {
         if (!active || everCaptured) return@Runnable
-        if (!confirmedSupported) {
-            // First-time probe failed on this ROM: hand off seamlessly to Activity fallback
+        if (currentTier == CaptureTier.SLIM_EDGE && !slimSupportedConfirmed) {
+            // Tier 1 slim strip not granted capture on this ROM: upgrade in-place to Tier 2
+            slimRejected = true
+            upgradeToFullscreenOverlayInPlace()
+            return@Runnable
+        }
+        if (!fullscreenSupportedConfirmed && !slimSupportedConfirmed) {
+            // Neither overlay tier obtained capture: hand off seamlessly to Activity fallback
             deactivateSilentlyForFallback()
             onFallbackToActivity()
         } else {
+            // Confirmed tier had a transient hitch: cancel this crossing cleanly without permanent downgrade
             deactivate(fromRemoteReturn = false)
         }
     }
@@ -98,7 +126,7 @@ class HostCaptureOverlay(
         if (active) {
             pill.animate()
                 .alpha(0f)
-                .setDuration(280L)
+                .setDuration(260L)
                 .withEndAction {
                     if (pillHint === pill) {
                         pill.visibility = View.GONE
@@ -111,7 +139,7 @@ class HostCaptureOverlay(
     private val edgeGlowDimRunnable = Runnable {
         val glow = edgeGlow ?: return@Runnable
         if (active) {
-            glow.animate().alpha(0.22f).setDuration(450L).start()
+            glow.animate().alpha(0.22f).setDuration(420L).start()
         }
     }
 
@@ -159,7 +187,11 @@ class HostCaptureOverlay(
             if (!active) return
             if (hasCapture) {
                 everCaptured = true
-                confirmedSupported = true
+                if (currentTier == CaptureTier.SLIM_EDGE) {
+                    slimSupportedConfirmed = true
+                } else {
+                    fullscreenSupportedConfirmed = true
+                }
                 mainHandler.removeCallbacks(captureRetryRunnable)
                 mainHandler.removeCallbacks(captureTimeoutRunnable)
             } else if (everCaptured) {
@@ -169,6 +201,8 @@ class HostCaptureOverlay(
     }
 
     fun isActive(): Boolean = active
+
+    fun currentTierLabel(): String = currentTier.label
 
     fun attach(): Boolean {
         if (attached && rootView != null) return true
@@ -186,7 +220,7 @@ class HostCaptureOverlay(
             setBackgroundColor(Color.parseColor("#AA4D9EFF"))
             alpha = 0.85f
             layoutParams = FrameLayout.LayoutParams(
-                maxOf(4, (2f * density).toInt()),
+                FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 Gravity.RIGHT
             )
@@ -217,16 +251,30 @@ class HostCaptureOverlay(
 
         root.setOnTouchListener { _, event ->
             if (!active) return@setOnTouchListener false
-            if (event.actionMasked == MotionEvent.ACTION_DOWN) {
-                val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
-                if (InputDeviceFilter.isTouchscreenOrStylusExit(event.source, tool)) {
-                    deactivate(fromRemoteReturn = false)
-                    return@setOnTouchListener true
+            when (event.actionMasked) {
+                MotionEvent.ACTION_OUTSIDE -> {
+                    // User tapped host screen outside our slim edge strip: the tap passes directly
+                    // to the underlying host app (zero swallowed tap) while we immediately release.
+                    val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+                    if (everCaptured || InputDeviceFilter.isTouchscreenOrStylusExit(event.source, tool)) {
+                        deactivate(fromRemoteReturn = false)
+                    }
+                    true
                 }
-                root.requestFocus()
-                root.requestPointerCapture()
+
+                MotionEvent.ACTION_DOWN -> {
+                    val tool = if (event.pointerCount > 0) event.getToolType(0) else MotionEvent.TOOL_TYPE_UNKNOWN
+                    if (InputDeviceFilter.isTouchscreenOrStylusExit(event.source, tool)) {
+                        deactivate(fromRemoteReturn = false)
+                        return@setOnTouchListener true
+                    }
+                    root.requestFocus()
+                    root.requestPointerCapture()
+                    true
+                }
+
+                else -> true
             }
-            true
         }
 
         root.setOnCapturedPointerListener { _, event ->
@@ -258,15 +306,17 @@ class HostCaptureOverlay(
         everFocused = false
         everCaptured = false
         hostClipSynced = false
+        currentCrossingEdge = crossingEdge
+        currentTier = if (slimRejected) CaptureTier.FULLSCREEN_OVERLAY else CaptureTier.SLIM_EDGE
         inputForwarder.resetLocalState()
         inputForwarder.syncPreferences()
 
         updateEdgeGlow(crossingEdge)
         if (!HostSessionService.hasShownCaptureHint) {
             HostSessionService.hasShownCaptureHint = true
-            flashPillMessage(
-                "直控 $targetName · 往回划 / 点屏 / Ctrl+Alt+Q 切回（无打断模式）",
-                durationMs = 2000L
+            showFeedbackMessage(
+                "直控 $targetName · 往回划 / 点屏直达 / Ctrl+Alt+Q 切回",
+                durationMs = 1900L
             )
         } else {
             pillHint?.visibility = View.GONE
@@ -274,7 +324,7 @@ class HostCaptureOverlay(
 
         root.visibility = View.VISIBLE
         val updated = runCatching {
-            windowManager.updateViewLayout(root, buildActiveLayoutParams())
+            windowManager.updateViewLayout(root, buildActiveLayoutParams(currentTier, crossingEdge))
             true
         }.getOrDefault(false)
 
@@ -300,9 +350,44 @@ class HostCaptureOverlay(
             mainHandler.postDelayed(captureRetryRunnable, CAPTURE_RETRY_MS)
         }
 
-        val timeoutMs = if (confirmedSupported) CONFIRMED_TIMEOUT_MS else FIRST_PROBE_TIMEOUT_MS
+        val timeoutMs = when {
+            currentTier == CaptureTier.SLIM_EDGE && slimSupportedConfirmed -> CONFIRMED_TIMEOUT_MS
+            currentTier == CaptureTier.SLIM_EDGE -> SLIM_PROBE_TIMEOUT_MS
+            fullscreenSupportedConfirmed -> CONFIRMED_TIMEOUT_MS
+            else -> FULLSCREEN_PROBE_TIMEOUT_MS
+        }
         mainHandler.postDelayed(captureTimeoutRunnable, timeoutMs)
         return true
+    }
+
+    private fun upgradeToFullscreenOverlayInPlace() {
+        val root = rootView ?: run {
+            deactivateSilentlyForFallback()
+            onFallbackToActivity()
+            return
+        }
+        currentTier = CaptureTier.FULLSCREEN_OVERLAY
+        everFocused = false
+        everCaptured = false
+        updateEdgeGlow(currentCrossingEdge)
+        val updated = runCatching {
+            windowManager.updateViewLayout(root, buildActiveLayoutParams(currentTier, currentCrossingEdge))
+            true
+        }.getOrDefault(false)
+        if (!updated) {
+            deactivateSilentlyForFallback()
+            onFallbackToActivity()
+            return
+        }
+        root.requestFocus()
+        if (root.hasWindowFocus()) {
+            everFocused = true
+            root.requestPointerCapture()
+            mainHandler.removeCallbacks(captureRetryRunnable)
+            mainHandler.postDelayed(captureRetryRunnable, CAPTURE_RETRY_MS)
+        }
+        mainHandler.removeCallbacks(captureTimeoutRunnable)
+        mainHandler.postDelayed(captureTimeoutRunnable, FULLSCREEN_PROBE_TIMEOUT_MS)
     }
 
     fun deactivate(fromRemoteReturn: Boolean = false) {
@@ -381,10 +466,17 @@ class HostCaptureOverlay(
 
     private fun updateEdgeGlow(crossingEdge: Byte) {
         val glow = edgeGlow ?: return
-        val params = glow.layoutParams as? FrameLayout.LayoutParams
+        val density = context.resources.displayMetrics.density
+        val desiredWidth = if (currentTier == CaptureTier.SLIM_EDGE) {
+            FrameLayout.LayoutParams.MATCH_PARENT
+        } else {
+            maxOf(4, (2f * density).toInt())
+        }
         val desiredGravity = if (crossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
-        if (params != null && params.gravity != desiredGravity) {
+        val params = glow.layoutParams as? FrameLayout.LayoutParams
+        if (params != null && (params.gravity != desiredGravity || params.width != desiredWidth)) {
             params.gravity = desiredGravity
+            params.width = desiredWidth
             glow.layoutParams = params
         }
         glow.animate().cancel()
@@ -393,9 +485,15 @@ class HostCaptureOverlay(
         mainHandler.postDelayed(edgeGlowDimRunnable, 550L)
     }
 
-    private fun flashPillMessage(msg: String, durationMs: Long = 1200L) {
-        val pill = pillHint ?: return
+    private fun showFeedbackMessage(msg: String, durationMs: Long = 1200L) {
         if (!active) return
+        if (currentTier == CaptureTier.SLIM_EDGE) {
+            // Slim edge strip is 3dp wide; display lightweight non-focusable Toast without
+            // allocating a fullscreen surface.
+            runCatching { Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+            return
+        }
+        val pill = pillHint ?: return
         mainHandler.removeCallbacks(pillHideRunnable)
         pill.animate().cancel()
         pill.text = msg
@@ -430,19 +528,37 @@ class HostCaptureOverlay(
         }
     }
 
-    private fun buildActiveLayoutParams(): WindowManager.LayoutParams {
+    private fun buildActiveLayoutParams(tier: CaptureTier, crossingEdge: Byte): WindowManager.LayoutParams {
+        val density = context.resources.displayMetrics.density
+        val isSlim = tier == CaptureTier.SLIM_EDGE
+        val width = if (isSlim) {
+            maxOf(6, (SLIM_STRIP_WIDTH_DP * density).toInt())
+        } else {
+            WindowManager.LayoutParams.MATCH_PARENT
+        }
+        val baseFlags = WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
+            WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
+            WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM
+        val flags = if (isSlim) {
+            baseFlags or
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_WATCH_OUTSIDE_TOUCH
+        } else {
+            baseFlags
+        }
+        val edgeGravity = if (isSlim) {
+            Gravity.TOP or if (crossingEdge == PadLinkProtocol.EDGE_LEFT) Gravity.LEFT else Gravity.RIGHT
+        } else {
+            Gravity.TOP or Gravity.LEFT
+        }
         return WindowManager.LayoutParams(
-            WindowManager.LayoutParams.MATCH_PARENT,
+            width,
             WindowManager.LayoutParams.MATCH_PARENT,
             overlayWindowType(),
-            // FLAG_ALT_FOCUSABLE_IM without FLAG_NOT_FOCUSABLE tells WMS this focused window
-            // does NOT need an IME, so the host app's soft keyboard/layout stays undisturbed.
-            WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN or
-                WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON or
-                WindowManager.LayoutParams.FLAG_ALT_FOCUSABLE_IM,
+            flags,
             PixelFormat.TRANSLUCENT
         ).apply {
-            gravity = Gravity.TOP or Gravity.LEFT
+            gravity = edgeGravity
             softInputMode = WindowManager.LayoutParams.SOFT_INPUT_STATE_UNCHANGED or
                 WindowManager.LayoutParams.SOFT_INPUT_ADJUST_NOTHING
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {

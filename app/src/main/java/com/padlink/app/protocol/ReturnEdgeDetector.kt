@@ -6,12 +6,13 @@ package com.padlink.app.protocol
  * Includes cooldown guard and drag protection (never crosses while any mouse button is held).
  */
 class ReturnEdgeDetector(
-    private val cooldownMs: Long = 220L,
-    private val pushThreshold: Int = 16
+    private val cooldownMs: Long = 140L,
+    private val pushThreshold: Int = 12
 ) {
     private var returnEdge: Byte = PadLinkProtocol.EDGE_LEFT
     private var enteredAtMs: Long = 0L
     private var atEdge: Boolean = false
+    private var cooldownClearedByExit: Boolean = false
     private var pushAccum: Int = 0
     private var triggered: Boolean = false
 
@@ -19,11 +20,17 @@ class ReturnEdgeDetector(
         returnEdge = edge
         enteredAtMs = nowMs
         atEdge = false
+        cooldownClearedByExit = false
         pushAccum = 0
         triggered = false
     }
 
     fun onEdgeHover(inEdgeZone: Boolean) {
+        if (atEdge && !inEdgeZone) {
+            // Cursor genuinely moved off the return edge into the receiver screen;
+            // clear entry cooldown immediately so deliberate fast returns never hit a wall.
+            cooldownClearedByExit = true
+        }
         atEdge = inEdgeZone
         if (!inEdgeZone) {
             pushAccum = 0
@@ -41,7 +48,7 @@ class ReturnEdgeDetector(
             pushAccum = 0
             return false
         }
-        if (nowMs - enteredAtMs < cooldownMs) {
+        if (!cooldownClearedByExit && nowMs - enteredAtMs < cooldownMs) {
             pushAccum = 0
             return false
         }
@@ -138,7 +145,7 @@ data class SnapMouseAction(
  */
 class EntrySnapAligner {
     companion object {
-        const val DEFAULT_VELOCITY_RESET_MS = 45L
+        const val DEFAULT_VELOCITY_RESET_MS = 32L
     }
 
     private var generation: Int = 0

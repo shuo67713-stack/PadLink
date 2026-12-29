@@ -22,10 +22,18 @@ class HostInputForwarder(
 ) {
     private val keyboardState = HidKeyboardState()
     private val pointerProcessor = PointerMotionProcessor()
+    private var cachedTouchpadDeviceId = Int.MIN_VALUE
+    private var cachedTouchpadSource = Int.MIN_VALUE
+    private var cachedTouchpadScale = 1.0f
 
     fun syncPreferences() {
         pointerProcessor.sensitivity = HostSessionService.pointerSensitivity
         pointerProcessor.naturalScroll = HostSessionService.naturalScroll
+    }
+
+    fun invalidateDeviceCache() {
+        cachedTouchpadDeviceId = Int.MIN_VALUE
+        cachedTouchpadSource = Int.MIN_VALUE
     }
 
     fun handleCapturedPointer(event: MotionEvent) {
@@ -153,9 +161,7 @@ class HostInputForwarder(
             }
 
             MotionEvent.ACTION_MOVE -> {
-                val scale = PointerMotionProcessor.computeTouchpadScale(
-                    event.device?.getMotionRange(MotionEvent.AXIS_X, event.source)?.range
-                )
+                val scale = resolveTouchpadScale(event)
                 when (event.pointerCount) {
                     1 -> pointerProcessor.onTouchpadSingleMove(
                         event.getPointerId(0),
@@ -234,6 +240,21 @@ class HostInputForwarder(
             packet.hscroll
         )
         HostSessionService.sendFrame(PadLinkProtocol.MSG_MOUSE, report)
+    }
+
+    private fun resolveTouchpadScale(event: MotionEvent): Float {
+        val devId = event.deviceId
+        val src = event.source
+        if (devId == cachedTouchpadDeviceId && src == cachedTouchpadSource) {
+            return cachedTouchpadScale
+        }
+        val computed = PointerMotionProcessor.computeTouchpadScale(
+            event.device?.getMotionRange(MotionEvent.AXIS_X, src)?.range
+        )
+        cachedTouchpadDeviceId = devId
+        cachedTouchpadSource = src
+        cachedTouchpadScale = computed
+        return computed
     }
 
     private fun mapButtons(buttonState: Int): Int {

@@ -175,8 +175,10 @@ class UhidUserService : IUhidService.Stub {
                     try {
                         val rawClip = cachedMethod.invoke(svc, *cachedArgs)
                         if (rawClip != null) {
-                            val text = extractText(rawClip)
-                            if (!text.isNullOrEmpty()) return text
+                            // Valid ClipData retrieved via verified (method, pkg): if it holds
+                            // non-text content (e.g., image), return null immediately instead of
+                            // rescanning every reflection overload.
+                            return extractText(rawClip)?.takeIf { it.isNotEmpty() }
                         }
                     } catch (_: Throwable) {
                         cache.clear()
@@ -261,17 +263,22 @@ class UhidUserService : IUhidService.Stub {
         }
     }
 
-    private val lock = Any()
+    private val lifecycleLock = Any()
+    private val mouseLock = Any()
+    private val keyboardLock = Any()
     private val clipboardLock = Any()
     private val serviceContext: Context?
+    @Volatile
     private var mouseFd: FileDescriptor? = null
+    @Volatile
     private var keyboardFd: FileDescriptor? = null
     private var clipboardService: Any? = null
     private val readClipCache = ClipboardMethodCache()
     private val writeClipCache = ClipboardMethodCache()
+    @Volatile
     private var lastError: String = ""
 
-    // Pre-allocated UHID_INPUT2 packets (guarded by lock) to eliminate hot-path heap churn
+    // Pre-allocated UHID_INPUT2 packets (guarded by mouseLock / keyboardLock) to eliminate hot-path heap churn
     private val mouseInputBuf = PadLinkProtocol.buildUhidInput2Req(PadLinkProtocol.EMPTY_MOUSE_REPORT)
     private val keyboardInputBuf = PadLinkProtocol.buildUhidInput2Req(PadLinkProtocol.EMPTY_KEYBOARD_REPORT)
 
@@ -290,7 +297,7 @@ class UhidUserService : IUhidService.Stub {
         System.exit(0)
     }
 
-    override fun openDevices(): Boolean = synchronized(lock) {
+    override fun openDevices(): Boolean = synchronized(lifecycleLock) {
         if (mouseFd != null && keyboardFd != null) {
             return true
         }
@@ -304,8 +311,8 @@ class UhidUserService : IUhidService.Stub {
                 reportDesc = PadLinkProtocol.MOUSE_REPORT_DESC
             )
             Os.write(mFd, mCreate, 0, mCreate.size)
-            mouseFd = mFd
-            spawnUhidDrainThread("PadLink-UhidMouseRd", mFd)
+            synchronized(mouseLock) { mouseFd = mFd }
+            spawnUhidDrainThread("PadLink-UhidMouseRd", mFd, isMouse = true)
 
             val kFd = Os.open("/dev/uhid", OsConstants.O_RDWR, 0)
             val kCreate = PadLinkProtocol.buildUhidCreate2Req(
@@ -315,8 +322,8 @@ class UhidUserService : IUhidService.Stub {
                 reportDesc = PadLinkProtocol.KEYBOARD_REPORT_DESC
             )
             Os.write(kFd, kCreate, 0, kCreate.size)
-            keyboardFd = kFd
-            spawnUhidDrainThread("PadLink-UhidKbdRd", kFd)
+            synchronized(keyboardLock) { keyboardFd = kFd }
+            spawnUhidDrainThread("PadLink-UhidKbdRd", kFd, isMouse = false)
 
             // Let Android EventHub finish registering both HID nodes before first input arrives
             runCatching { Thread.sleep(EVENTHUB_SETTLE_MS) }
@@ -334,7 +341,7 @@ class UhidUserService : IUhidService.Stub {
 
     override fun writeMouse(report: ByteArray?) {
         if (report == null || report.size != PadLinkProtocol.MOUSE_REPORT_SIZE) return
-        synchronized(lock) {
+        synchronized(mouseLock) {
             val fd = mouseFd ?: return
             writeMouseLocked(fd, report)
         }
@@ -342,26 +349,28 @@ class UhidUserService : IUhidService.Stub {
 
     override fun writeKeyboard(report: ByteArray?) {
         if (report == null || report.size != PadLinkProtocol.KEYBOARD_REPORT_SIZE) return
-        synchronized(lock) {
+        synchronized(keyboardLock) {
             val fd = keyboardFd ?: return
             writeKeyboardLocked(fd, report)
         }
     }
 
     override fun releaseAll() {
-        synchronized(lock) {
+        synchronized(mouseLock) {
             mouseFd?.let { writeMouseLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
+        }
+        synchronized(keyboardLock) {
             keyboardFd?.let { writeKeyboardLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
         }
     }
 
     override fun closeDevices() {
-        synchronized(lock) {
+        synchronized(lifecycleLock) {
             closeLocked()
         }
     }
 
-    override fun getStatus(): String = synchronized(lock) {
+    override fun getStatus(): String = synchronized(lifecycleLock) {
         val opened = mouseFd != null && keyboardFd != null
         if (opened) {
             "UHID 就绪 (uid=${Os.getuid()})"
@@ -463,7 +472,7 @@ class UhidUserService : IUhidService.Stub {
      * Drains kernel uhid_event frames and replies to synchronous GET_REPORT / SET_REPORT
      * requests so the Linux HID core never stalls waiting on our virtual devices.
      */
-    private fun spawnUhidDrainThread(threadName: String, fd: FileDescriptor) {
+    private fun spawnUhidDrainThread(threadName: String, fd: FileDescriptor, isMouse: Boolean) {
         Thread({
             val buf = ByteArray(UHID_EVENT_BUFFER_SIZE)
             val byteOrder = ByteOrder.nativeOrder()
@@ -485,14 +494,14 @@ class UhidUserService : IUhidService.Stub {
                         if (n >= 8) {
                             val reqId = ByteBuffer.wrap(buf, 4, 4).order(byteOrder).int
                             val reply = PadLinkProtocol.buildUhidGetReportReply(reqId, byteOrder = byteOrder)
-                            writeRawIfActive(fd, reply)
+                            writeRawIfActive(fd, reply, isMouse)
                         }
                     }
                     PadLinkProtocol.UHID_SET_REPORT -> {
                         if (n >= 8) {
                             val reqId = ByteBuffer.wrap(buf, 4, 4).order(byteOrder).int
                             val reply = PadLinkProtocol.buildUhidSetReportReply(reqId, err = 0.toShort(), byteOrder = byteOrder)
-                            writeRawIfActive(fd, reply)
+                            writeRawIfActive(fd, reply, isMouse)
                         }
                     }
                 }
@@ -503,10 +512,17 @@ class UhidUserService : IUhidService.Stub {
         }
     }
 
-    private fun writeRawIfActive(fd: FileDescriptor, bytes: ByteArray) {
-        synchronized(lock) {
-            if (fd !== mouseFd && fd !== keyboardFd) return
-            runCatching { Os.write(fd, bytes, 0, bytes.size) }
+    private fun writeRawIfActive(fd: FileDescriptor, bytes: ByteArray, isMouse: Boolean) {
+        if (isMouse) {
+            synchronized(mouseLock) {
+                if (fd !== mouseFd) return
+                runCatching { Os.write(fd, bytes, 0, bytes.size) }
+            }
+        } else {
+            synchronized(keyboardLock) {
+                if (fd !== keyboardFd) return
+                runCatching { Os.write(fd, bytes, 0, bytes.size) }
+            }
         }
     }
 
@@ -533,18 +549,22 @@ class UhidUserService : IUhidService.Stub {
     private fun closeLocked() {
         val destroyReq = PadLinkProtocol.buildUhidDestroyReq()
 
-        mouseFd?.let {
-            runCatching { writeMouseLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
-            runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
-            runCatching { Os.close(it) }
+        synchronized(mouseLock) {
+            mouseFd?.let {
+                runCatching { writeMouseLocked(it, PadLinkProtocol.EMPTY_MOUSE_REPORT) }
+                runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
+                runCatching { Os.close(it) }
+            }
+            mouseFd = null
         }
-        mouseFd = null
 
-        keyboardFd?.let {
-            runCatching { writeKeyboardLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
-            runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
-            runCatching { Os.close(it) }
+        synchronized(keyboardLock) {
+            keyboardFd?.let {
+                runCatching { writeKeyboardLocked(it, PadLinkProtocol.EMPTY_KEYBOARD_REPORT) }
+                runCatching { Os.write(it, destroyReq, 0, destroyReq.size) }
+                runCatching { Os.close(it) }
+            }
+            keyboardFd = null
         }
-        keyboardFd = null
     }
 }

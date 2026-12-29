@@ -822,19 +822,27 @@ class ProtocolAndHidTest {
 
     @Test
     fun returnEdgeDetectorTunedDefaultsAreSnappyWhileGuardingEntryAndDrag() {
-        val detector = ReturnEdgeDetector() // default 220ms cooldown, 16 push threshold
+        val detector = ReturnEdgeDetector() // default 140ms cooldown, 12 push threshold
         detector.onEnterRemote(PadLinkProtocol.EDGE_LEFT, nowMs = 1000L)
         detector.onEdgeHover(true)
 
-        // Entry snap window (<220ms) is still protected
-        assertFalse(detector.onMouseDeltaX(-40, buttonsDown = 0, nowMs = 1150L))
+        // Entry snap window (<140ms) is still protected while parked at edge
+        assertFalse(detector.onMouseDeltaX(-40, buttonsDown = 0, nowMs = 1100L))
 
         // Dragging across return edge is still blocked after cooldown
-        assertFalse(detector.onMouseDeltaX(-40, buttonsDown = 1, nowMs = 1250L))
+        assertFalse(detector.onMouseDeltaX(-40, buttonsDown = 1, nowMs = 1180L))
 
-        // Deliberate push after 220ms triggers snappily at 16 counts
-        assertFalse(detector.onMouseDeltaX(-10, buttonsDown = 0, nowMs = 1260L))
-        assertTrue(detector.onMouseDeltaX(-6, buttonsDown = 0, nowMs = 1270L))
+        // Deliberate push after 140ms triggers snappily at 12 counts
+        assertFalse(detector.onMouseDeltaX(-8, buttonsDown = 0, nowMs = 1190L))
+        assertTrue(detector.onMouseDeltaX(-4, buttonsDown = 0, nowMs = 1200L))
+
+        // Leaving the return edge clears entry cooldown early for instant deliberate return
+        detector.onEnterRemote(PadLinkProtocol.EDGE_LEFT, nowMs = 2000L)
+        detector.onEdgeHover(true)
+        assertFalse(detector.onMouseDeltaX(-30, buttonsDown = 0, nowMs = 2030L))
+        detector.onEdgeHover(false)
+        detector.onEdgeHover(true)
+        assertTrue(detector.onMouseDeltaX(-14, buttonsDown = 0, nowMs = 2060L))
     }
 
     @Test
@@ -930,5 +938,129 @@ class ProtocolAndHidTest {
         val exitSessionIdx = receiverSrc.indexOf("exitRemoteSession(output, alreadyReleased = true)")
         assertTrue("MSG_RETURN_HOST must be written before exitRemoteSession", returnMsgIdx in 1 until exitSessionIdx)
         assertTrue(receiverSrc.contains("scheduleAsyncClipboardSync"))
+        assertTrue(receiverSrc.contains("scheduleAsyncClipboardWrite"))
+        assertTrue(receiverSrc.contains("skipFully"))
+
+        // Tier 1 slim zero-touch-block overlay invariants
+        assertTrue(overlayCaptureSrc.contains("FLAG_NOT_TOUCH_MODAL"))
+        assertTrue(overlayCaptureSrc.contains("FLAG_WATCH_OUTSIDE_TOUCH"))
+        assertTrue(overlayCaptureSrc.contains("MotionEvent.ACTION_OUTSIDE"))
+        assertTrue(overlayCaptureSrc.contains("upgradeToFullscreenOverlayInPlace"))
+    }
+
+    @Test
+    fun mouseReportCoalescingAndBatchEngineCollapseMovesWithoutCrossingButtonEdges() {
+        val m1 = PadLinkProtocol.encodeMouseReport(0, dx = 12, dy = -4, vscroll = 1, hscroll = 0)
+        val m2 = PadLinkProtocol.encodeMouseReport(0, dx = 8, dy = 10, vscroll = 2, hscroll = -1)
+        val merged = PadLinkProtocol.tryCoalesceMouseReports(m1, m2)
+        assertNotNull(merged)
+        assertEquals(0, PadLinkProtocol.decodeMouseButtons(merged!!))
+        assertEquals(20, PadLinkProtocol.decodeMouseDx(merged))
+        assertEquals(6, PadLinkProtocol.decodeMouseDy(merged))
+        assertEquals(3, merged[5].toInt())
+        assertEquals(-1, merged[6].toInt())
+
+        // Button transition must NEVER coalesce
+        val click = PadLinkProtocol.encodeMouseReport(1, dx = 2, dy = 3)
+        assertNull(PadLinkProtocol.tryCoalesceMouseReports(m2, click))
+
+        // Overflowing int16 dx or int8 scroll refuses to merge so zero displacement is lost
+        val big1 = PadLinkProtocol.encodeMouseReport(0, dx = 30000, dy = 0)
+        val big2 = PadLinkProtocol.encodeMouseReport(0, dx = 5000, dy = 0)
+        assertNull(PadLinkProtocol.tryCoalesceMouseReports(big1, big2))
+        val scroll1 = PadLinkProtocol.encodeMouseReport(0, dx = 0, dy = 0, vscroll = 100)
+        val scroll2 = PadLinkProtocol.encodeMouseReport(0, dx = 0, dy = 0, vscroll = 50)
+        assertNull(PadLinkProtocol.tryCoalesceMouseReports(scroll1, scroll2))
+
+        // Full batch coalescing collapses runs of pure moves while preserving clicks and keyboard frames
+        val batch = listOf(
+            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(0, 5, -2)),
+            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(0, 7, 6)),
+            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(1, 0, 0)),
+            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(1, 4, 1)),
+            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(1, 3, -1)),
+            PadLinkProtocol.Frame(PadLinkProtocol.MSG_KEYBOARD, PadLinkProtocol.EMPTY_KEYBOARD_REPORT),
+            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(0, -10, 2))
+        )
+        val out = ArrayList<PadLinkProtocol.Frame>()
+        HostSessionService.coalesceFrameBatch(batch, out)
+        assertEquals(4, out.size)
+        // 0: merged hover move (12, 4)
+        assertEquals(0, PadLinkProtocol.decodeMouseButtons(out[0].payload))
+        assertEquals(12, PadLinkProtocol.decodeMouseDx(out[0].payload))
+        assertEquals(4, PadLinkProtocol.decodeMouseDy(out[0].payload))
+        // 1: merged drag move (7, 0) with button=1
+        assertEquals(1, PadLinkProtocol.decodeMouseButtons(out[1].payload))
+        assertEquals(7, PadLinkProtocol.decodeMouseDx(out[1].payload))
+        assertEquals(0, PadLinkProtocol.decodeMouseDy(out[1].payload))
+        // 2: keyboard frame intact
+        assertEquals(PadLinkProtocol.MSG_KEYBOARD, out[2].type)
+        // 3: trailing mouse frame intact
+        assertEquals(-10, PadLinkProtocol.decodeMouseDx(out[3].payload))
+    }
+
+    @Test
+    fun copyOrCutKeyboardReportDetectionTriggersFastClipboardSync() {
+        val state = HidKeyboardState()
+        state.onKey(KeyEvent.KEYCODE_CTRL_LEFT, true)
+        val ctrlC = state.onKey(KeyEvent.KEYCODE_C, true)!!
+        assertTrue(PadLinkProtocol.isCopyOrCutKeyboardReport(ctrlC))
+
+        state.onKey(KeyEvent.KEYCODE_C, false)
+        val ctrlX = state.onKey(KeyEvent.KEYCODE_X, true)!!
+        assertTrue(PadLinkProtocol.isCopyOrCutKeyboardReport(ctrlX))
+
+        // Ctrl+Shift+C (terminal copy) also triggers fast sync
+        state.onKey(KeyEvent.KEYCODE_X, false)
+        state.onKey(KeyEvent.KEYCODE_SHIFT_LEFT, true)
+        val ctrlShiftC = state.onKey(KeyEvent.KEYCODE_C, true)!!
+        assertTrue(PadLinkProtocol.isCopyOrCutKeyboardReport(ctrlShiftC))
+
+        // Ctrl+Alt+C or plain C or Ctrl+V must NOT trigger copy sync
+        state.onKey(KeyEvent.KEYCODE_ALT_LEFT, true)
+        assertFalse(PadLinkProtocol.isCopyOrCutKeyboardReport(state.buildReport()))
+
+        state.reset()
+        assertFalse(PadLinkProtocol.isCopyOrCutKeyboardReport(state.onKey(KeyEvent.KEYCODE_C, true)!!))
+        state.reset()
+        state.onKey(KeyEvent.KEYCODE_CTRL_RIGHT, true)
+        assertFalse(PadLinkProtocol.isCopyOrCutKeyboardReport(state.onKey(KeyEvent.KEYCODE_V, true)!!))
+    }
+
+    @Test
+    fun uhidClipboardCacheDoesNotRescanOverloadsForNonTextClipData() {
+        val fake = FakeClipboardService()
+        val cache = UhidUserService.ClipboardMethodCache()
+
+        // Prime cache with valid text read
+        assertEquals(
+            "FromColorOS15",
+            UhidUserService.tryReadClipboardFromService(
+                svc = fake,
+                pkgCandidates = arrayOf("com.android.shell", "android"),
+                cache = cache
+            ) { it as? String }
+        )
+
+        // Now simulate a valid non-text ClipData (e.g., copied image): extractText returns null.
+        // Cached (method, pkg) returns non-null rawClip, so it must NOT rescan other overloads!
+        fake.getCalls.clear()
+        val nonText = UhidUserService.tryReadClipboardFromService(
+            svc = fake,
+            pkgCandidates = arrayOf("com.android.shell", "android"),
+            cache = cache
+        ) { null }
+        assertNull(nonText)
+        assertEquals(listOf("4:android:0:0"), fake.getCalls)
+    }
+
+    @Test
+    fun edgeStripWidthSupportsNarrowHostAndWiderReceiverReturnStrip() {
+        val hostPx = EdgeTriggerOverlay.computeStripWidthPx(EdgeTriggerOverlay.DEFAULT_HOST_STRIP_WIDTH_DP, density = 3f)
+        val recvPx = EdgeTriggerOverlay.computeStripWidthPx(EdgeTriggerOverlay.DEFAULT_RECEIVER_RETURN_STRIP_WIDTH_DP, density = 3f)
+        assertEquals(9, hostPx)
+        assertEquals(15, recvPx)
+        assertTrue(recvPx > hostPx)
+        assertEquals(6, EdgeTriggerOverlay.computeStripWidthPx(1f, density = 1f))
     }
 }

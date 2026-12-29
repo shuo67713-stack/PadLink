@@ -29,11 +29,19 @@ data class EdgeStripBounds(
  */
 class EdgeTriggerOverlay(
     private val context: Context,
+    private val stripWidthDp: Float = DEFAULT_HOST_STRIP_WIDTH_DP,
     private val onHoverStateChanged: (inEdge: Boolean, yRatio: Float) -> Unit
 ) {
     companion object {
-        private const val STRIP_WIDTH_DP = 4f
+        const val DEFAULT_HOST_STRIP_WIDTH_DP = 3f
+        const val DEFAULT_RECEIVER_RETURN_STRIP_WIDTH_DP = 5f
         private const val CORNER_DEADZONE_DP = 72f
+
+        fun computeStripWidthPx(stripWidthDp: Float, density: Float): Int {
+            val safeDp = stripWidthDp.coerceIn(2f, 16f)
+            val safeDensity = density.coerceAtLeast(1f)
+            return maxOf(6, (safeDp * safeDensity).toInt())
+        }
 
         /**
          * Pure geometry helper: excludes top & bottom corners (clamped to <= 20% height each)
@@ -211,7 +219,7 @@ class EdgeTriggerOverlay(
 
     private fun buildLayoutParams(edge: Byte): WindowManager.LayoutParams {
         val density = context.resources.displayMetrics.density
-        val widthPx = maxOf(8, (STRIP_WIDTH_DP * density).toInt())
+        val widthPx = computeStripWidthPx(stripWidthDp, density)
         val deadzonePx = (CORNER_DEADZONE_DP * density).toInt()
         val (_, screenH) = getScreenSize(context)
         currentScreenHeight = screenH

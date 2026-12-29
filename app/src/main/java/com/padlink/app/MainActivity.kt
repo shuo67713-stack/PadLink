@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v2.4.0 双平板无缝键鼠"
+            text = "PadLink v2.5.0 双平板无缝键鼠"
             textSize = 24f
             setTextColor(Color.WHITE)
         })
@@ -498,7 +498,12 @@ class MainActivity : AppCompatActivity() {
         } else {
             ""
         }
-        hostSessionStatusText.text = "${HostSessionService.currentStatus}$rtt"
+        val mode = if (HostSessionService.isConnected) {
+            "\n模式：${HostSessionService.captureModeLabel}"
+        } else {
+            ""
+        }
+        hostSessionStatusText.text = "${HostSessionService.currentStatus}$rtt$mode"
     }
 
     private fun refreshShizukuState() {

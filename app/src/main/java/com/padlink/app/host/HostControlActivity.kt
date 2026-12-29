@@ -90,9 +90,16 @@ class HostControlActivity : AppCompatActivity() {
     }
 
     private val inputDeviceListener = object : InputManager.InputDeviceListener {
-        override fun onInputDeviceAdded(deviceId: Int) = Unit
-        override fun onInputDeviceChanged(deviceId: Int) = Unit
+        override fun onInputDeviceAdded(deviceId: Int) {
+            inputForwarder.invalidateDeviceCache()
+        }
+
+        override fun onInputDeviceChanged(deviceId: Int) {
+            inputForwarder.invalidateDeviceCache()
+        }
+
         override fun onInputDeviceRemoved(deviceId: Int) {
+            inputForwarder.invalidateDeviceCache()
             if (!exiting && HostSessionService.isConnected) {
                 inputForwarder.sendReleaseAll()
             }
