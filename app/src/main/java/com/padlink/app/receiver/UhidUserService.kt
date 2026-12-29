@@ -27,6 +27,31 @@ import java.nio.charset.StandardCharsets
 @Keep
 class UhidUserService : IUhidService.Stub {
 
+    internal class ClipboardMethodCache {
+        var serviceClass: Class<*>? = null
+        var method: Method? = null
+        var pkg: String? = null
+
+        fun get(svcClass: Class<*>): Pair<Method, String>? {
+            if (serviceClass != svcClass) return null
+            val m = method ?: return null
+            val p = pkg ?: return null
+            return m to p
+        }
+
+        fun put(svcClass: Class<*>, m: Method, p: String) {
+            serviceClass = svcClass
+            method = m
+            pkg = p
+        }
+
+        fun clear() {
+            serviceClass = null
+            method = null
+            pkg = null
+        }
+    }
+
     companion object {
         private const val TAG = "PadLinkUhid"
         // sizeof(struct uhid_event) in Linux UAPI (4 + 4376)
@@ -128,31 +153,6 @@ class UhidUserService : IUhidService.Stub {
             ).firstOrNull { !it.isNullOrEmpty() } ?: return null
             val utf8 = candidate.toByteArray(StandardCharsets.UTF_8)
             return if (utf8.size <= maxBytes) candidate else null
-        }
-
-        internal class ClipboardMethodCache {
-            var serviceClass: Class<*>? = null
-            var method: Method? = null
-            var pkg: String? = null
-
-            fun get(svcClass: Class<*>): Pair<Method, String>? {
-                if (serviceClass != svcClass) return null
-                val m = method ?: return null
-                val p = pkg ?: return null
-                return m to p
-            }
-
-            fun put(svcClass: Class<*>, m: Method, p: String) {
-                serviceClass = svcClass
-                method = m
-                pkg = p
-            }
-
-            fun clear() {
-                serviceClass = null
-                method = null
-                pkg = null
-            }
         }
 
         internal fun tryReadClipboardFromService(

@@ -102,11 +102,15 @@ class HostInputForwarder(
         keyboardState.reset()
     }
 
-    fun sendReleaseAll() {
+    fun releaseDevices() {
         pointerProcessor.reset()
         val emptyKb = keyboardState.reset()
         HostSessionService.sendFrame(PadLinkProtocol.MSG_KEYBOARD, emptyKb)
         HostSessionService.sendFrame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.EMPTY_MOUSE_REPORT)
+    }
+
+    fun sendReleaseAll() {
+        resetLocalState()
         HostSessionService.sendFrame(PadLinkProtocol.MSG_RELEASE_ALL, ByteArray(0))
     }
 

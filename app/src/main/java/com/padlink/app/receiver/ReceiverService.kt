@@ -69,12 +69,11 @@ class ReceiverService : Service() {
     private val running = AtomicBoolean(false)
     private val detectorLock = Any()
     private val outputLock = Any()
-    private val sessionLock = Any()
     private val snapLock = Any()
     private val returnDetector = ReturnEdgeDetector()
     private val clipboardSync = PadLinkProtocol.ClipboardSyncTracker()
     private val entrySnapAligner = EntrySnapAligner()
-    private var inRemoteSession: Boolean = false
+    private val inRemoteSession = AtomicBoolean(false)
     private var pendingSnapRunnable: Runnable? = null
 
     @Volatile
@@ -94,7 +93,7 @@ class ReceiverService : Service() {
 
     private val clipboardPreSyncRunnable = object : Runnable {
         override fun run() {
-            if (!running.get() || !isInRemoteSession()) return
+            if (!running.get() || !inRemoteSession.get()) return
             val out = activeOutput ?: return
             scheduleAsyncClipboardSync(out)
             mainHandler.postDelayed(this, CLIPBOARD_PRESYNC_INTERVAL_MS)
@@ -102,7 +101,7 @@ class ReceiverService : Service() {
     }
 
     private val fastCopySyncRunnable = Runnable {
-        if (!running.get() || !isInRemoteSession()) return@Runnable
+        if (!running.get() || !inRemoteSession.get()) return@Runnable
         val out = activeOutput ?: return@Runnable
         scheduleAsyncClipboardSync(out)
     }
@@ -165,9 +164,13 @@ class ReceiverService : Service() {
                 scheduleBindRetry("Shizuku 绑定句柄无效，正在重试...")
                 return
             }
+            val svc = IUhidService.Stub.asInterface(binder) ?: run {
+                serviceBound = false
+                scheduleBindRetry("Shizuku 服务不可用，正在重试...")
+                return
+            }
             serviceBound = true
             bindAttempts = 0
-            val svc = IUhidService.Stub.asInterface(binder)
             uhidService = svc
             Thread({
                 val ok = runCatching { svc.openDevices() }.getOrDefault(false)
@@ -341,76 +344,31 @@ class ReceiverService : Service() {
             val output = DataOutputStream(BufferedOutputStream(client.getOutputStream(), 1024))
             activeOutput = output
 
-            // Pre-allocated hot-path buffers eliminate per-event heap allocations & ART Minor GC pauses
-            val mouseBuf = ByteArray(PadLinkProtocol.MOUSE_REPORT_SIZE)
-            val keyboardBuf = ByteArray(PadLinkProtocol.KEYBOARD_REPORT_SIZE)
-
+            val frames = ReceiverFrames(input)
             while (running.get() && !client.isClosed) {
-                val frameType = input.readByte()
-                val frameLen = input.readUnsignedShort()
-                when (frameType) {
+                val frame = frames.read(inRemoteSession.get()) ?: continue
+                if (!running.get()) break
+                val payload = frame.payload
+                when (frame.type) {
                     PadLinkProtocol.MSG_MOUSE -> {
-                        if (frameLen == PadLinkProtocol.MOUSE_REPORT_SIZE) {
-                            input.readFully(mouseBuf)
-                            val forwarded = if (!entrySnapAligner.isPending()) {
-                                // Zero-allocation steady-state hot path (99.9% of all packets)
-                                runCatching { uhidService?.writeMouse(mouseBuf) }
-                                true
-                            } else {
-                                val reportCopy = mouseBuf.copyOf()
-                                synchronized(snapLock) {
-                                    val action = entrySnapAligner.onMouseReport(reportCopy)
-                                    if (action.cancelScheduledTimeout) {
-                                        clearPendingSnapCallbackLocked()
-                                    }
-                                    for (report in action.reportsToSend) {
-                                        runCatching { uhidService?.writeMouse(report) }
-                                    }
-                                    action.reportsToSend.isNotEmpty()
-                                }
+                        if (forwardMouse(payload)) {
+                            cancelPendingSnap()
+                            runCatching { uhidService?.releaseAll() }
+                            synchronized(outputLock) {
+                                PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_RETURN_HOST, EMPTY_BYTES)
                             }
-                            if (forwarded) {
-                                val buttons = PadLinkProtocol.decodeMouseButtons(mouseBuf)
-                                val dx = PadLinkProtocol.decodeMouseDx(mouseBuf)
-                                val shouldReturn = synchronized(detectorLock) {
-                                    returnDetector.onMouseDeltaX(dx, buttons, SystemClock.uptimeMillis())
-                                }
-                                if (shouldReturn) {
-                                    // Send MSG_RETURN_HOST IMMEDIATELY (0ms) so host regains control
-                                    // without stalling on Shizuku clipboard Binder IPC; clipboard is
-                                    // pre-synced during remote session and flushed asynchronously.
-                                    cancelPendingSnap()
-                                    runCatching { uhidService?.releaseAll() }
-                                    synchronized(outputLock) {
-                                        PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_RETURN_HOST, EMPTY_BYTES)
-                                    }
-                                    exitRemoteSession(output, alreadyReleased = true)
-                                }
-                            }
-                        } else if (frameLen > 0) {
-                            skipFully(input, frameLen)
+                            exitRemoteSession(output, alreadyReleased = true)
                         }
                     }
                     PadLinkProtocol.MSG_KEYBOARD -> {
-                        if (frameLen == PadLinkProtocol.KEYBOARD_REPORT_SIZE) {
-                            input.readFully(keyboardBuf)
-                            runCatching { uhidService?.writeKeyboard(keyboardBuf) }
-                            if (PadLinkProtocol.isCopyOrCutKeyboardReport(keyboardBuf)) {
-                                // Fast clipboard pre-sync ~120ms after Ctrl+C / Ctrl+X so text is
-                                // already sitting in the host clipboard before the user even returns.
-                                mainHandler.removeCallbacks(fastCopySyncRunnable)
-                                mainHandler.postDelayed(fastCopySyncRunnable, CLIPBOARD_COPY_TRIGGER_DELAY_MS)
-                            }
-                        } else if (frameLen > 0) {
-                            skipFully(input, frameLen)
+                        runCatching { uhidService?.writeKeyboard(payload) }
+                        if (PadLinkProtocol.isCopyOrCutKeyboardReport(payload)) {
+                            mainHandler.removeCallbacks(fastCopySyncRunnable)
+                            mainHandler.postDelayed(fastCopySyncRunnable, CLIPBOARD_COPY_TRIGGER_DELAY_MS)
                         }
                     }
-                    PadLinkProtocol.MSG_RELEASE_ALL -> {
-                        if (frameLen > 0) skipFully(input, frameLen)
-                        exitRemoteSession(output)
-                    }
+                    PadLinkProtocol.MSG_RELEASE_ALL -> exitRemoteSession(output)
                     PadLinkProtocol.MSG_EDGE_ENTER -> {
-                        val payload = readPayloadBytes(input, frameLen)
                         val enter = PadLinkProtocol.decodeEdgeEnter(payload)
                         enterRemoteSession()
                         synchronized(detectorLock) {
@@ -429,23 +387,18 @@ class ReceiverService : Service() {
                         }
                     }
                     PadLinkProtocol.MSG_PING -> {
-                        val payload = readPayloadBytes(input, frameLen)
                         synchronized(outputLock) {
                             PadLinkProtocol.writeFrame(output, PadLinkProtocol.MSG_PONG, payload)
                         }
                     }
                     PadLinkProtocol.MSG_CLIPBOARD -> {
-                        val payload = readPayloadBytes(input, frameLen)
                         val text = String(payload, StandardCharsets.UTF_8)
                         if (text.isNotEmpty()) {
                             clipboardSync.recordRemoteReceived(text)
                             // Offload synchronous Shizuku IClipboard Binder IPC off the TCP reader
                             // thread so incoming mouse/keyboard packets never stall on crossing.
-                            scheduleAsyncClipboardWrite(text)
+                            scheduleAsyncClipboardWrite(output, text)
                         }
-                    }
-                    else -> {
-                        if (frameLen > 0) skipFully(input, frameLen)
                     }
                 }
             }
@@ -466,47 +419,34 @@ class ReceiverService : Service() {
         }
     }
 
-    private fun readPayloadBytes(input: DataInputStream, len: Int): ByteArray {
-        if (len <= 0) return EMPTY_BYTES
-        val buf = ByteArray(len)
-        input.readFully(buf)
-        return buf
-    }
-
-    private fun skipFully(input: DataInputStream, len: Int) {
-        var remaining = len
-        while (remaining > 0) {
-            val skipped = input.skipBytes(remaining)
-            if (skipped > 0) {
-                remaining -= skipped
+    /** Serialize timeout and input writes so a move cannot overtake the entry jump. */
+    private fun forwardMouse(report: ByteArray): Boolean {
+        synchronized(snapLock) {
+            if (pendingSnapRunnable == null) {
+                runCatching { uhidService?.writeMouse(report) }
             } else {
-                // Fallback single-byte read ensures EOF throws EOFException instead of spinning
-                input.readByte()
-                remaining--
+                val action = entrySnapAligner.onMouseReport(report)
+                if (action.cancelScheduledTimeout) clearPendingSnapCallbackLocked()
+                if (action.reportsToSend.isEmpty()) return false
+                for (item in action.reportsToSend) runCatching { uhidService?.writeMouse(item) }
             }
         }
+        return synchronized(detectorLock) {
+            returnDetector.onMouseDeltaX(
+                PadLinkProtocol.decodeMouseDx(report), PadLinkProtocol.decodeMouseButtons(report),
+                SystemClock.uptimeMillis()
+            )
+        }
     }
 
-    private fun isInRemoteSession(): Boolean = synchronized(sessionLock) { inRemoteSession }
-
     private fun enterRemoteSession() {
-        synchronized(sessionLock) {
-            inRemoteSession = true
-        }
+        inRemoteSession.set(true)
         mainHandler.removeCallbacks(clipboardPreSyncRunnable)
         mainHandler.postDelayed(clipboardPreSyncRunnable, CLIPBOARD_PRESYNC_INTERVAL_MS)
     }
 
-    private fun consumeRemoteSession(): Boolean = synchronized(sessionLock) {
-        if (!inRemoteSession) return false
-        inRemoteSession = false
-        true
-    }
-
     private fun resetRemoteSessionState() {
-        synchronized(sessionLock) {
-            inRemoteSession = false
-        }
+        inRemoteSession.set(false)
         mainHandler.removeCallbacks(clipboardPreSyncRunnable)
         mainHandler.removeCallbacks(fastCopySyncRunnable)
         cancelPendingSnap()
@@ -521,7 +461,7 @@ class ReceiverService : Service() {
             cancelPendingSnap()
             runCatching { uhidService?.releaseAll() }
         }
-        val wasInSession = consumeRemoteSession()
+        val wasInSession = inRemoteSession.getAndSet(false)
         if (detachEdgeOverlay) {
             mainHandler.removeCallbacks(clipboardPreSyncRunnable)
             mainHandler.removeCallbacks(fastCopySyncRunnable)
@@ -544,13 +484,14 @@ class ReceiverService : Service() {
         }
     }
 
-    private fun scheduleAsyncClipboardWrite(text: String) {
+    private fun scheduleAsyncClipboardWrite(output: DataOutputStream, text: String) {
         runCatching {
             clipboardExecutor.execute {
-                if (!running.get()) return@execute
+                if (!running.get() || activeOutput !== output) return@execute
                 val wroteViaShell = runCatching { uhidService?.writeClipboard(text) == true }.getOrDefault(false)
                 if (!wroteViaShell) {
                     mainHandler.post {
+                        if (activeOutput !== output) return@post
                         runCatching {
                             val cm = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
                             cm.setPrimaryClip(ClipData.newPlainText("PadLink", text))

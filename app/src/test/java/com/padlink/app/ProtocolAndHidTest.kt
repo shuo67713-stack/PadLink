@@ -939,64 +939,12 @@ class ProtocolAndHidTest {
         assertTrue("MSG_RETURN_HOST must be written before exitRemoteSession", returnMsgIdx in 1 until exitSessionIdx)
         assertTrue(receiverSrc.contains("scheduleAsyncClipboardSync"))
         assertTrue(receiverSrc.contains("scheduleAsyncClipboardWrite"))
-        assertTrue(receiverSrc.contains("skipFully"))
 
         // Tier 1 slim zero-touch-block overlay invariants
         assertTrue(overlayCaptureSrc.contains("FLAG_NOT_TOUCH_MODAL"))
         assertTrue(overlayCaptureSrc.contains("FLAG_WATCH_OUTSIDE_TOUCH"))
         assertTrue(overlayCaptureSrc.contains("MotionEvent.ACTION_OUTSIDE"))
         assertTrue(overlayCaptureSrc.contains("upgradeToFullscreenOverlayInPlace"))
-    }
-
-    @Test
-    fun mouseReportCoalescingAndBatchEngineCollapseMovesWithoutCrossingButtonEdges() {
-        val m1 = PadLinkProtocol.encodeMouseReport(0, dx = 12, dy = -4, vscroll = 1, hscroll = 0)
-        val m2 = PadLinkProtocol.encodeMouseReport(0, dx = 8, dy = 10, vscroll = 2, hscroll = -1)
-        val merged = PadLinkProtocol.tryCoalesceMouseReports(m1, m2)
-        assertNotNull(merged)
-        assertEquals(0, PadLinkProtocol.decodeMouseButtons(merged!!))
-        assertEquals(20, PadLinkProtocol.decodeMouseDx(merged))
-        assertEquals(6, PadLinkProtocol.decodeMouseDy(merged))
-        assertEquals(3, merged[5].toInt())
-        assertEquals(-1, merged[6].toInt())
-
-        // Button transition must NEVER coalesce
-        val click = PadLinkProtocol.encodeMouseReport(1, dx = 2, dy = 3)
-        assertNull(PadLinkProtocol.tryCoalesceMouseReports(m2, click))
-
-        // Overflowing int16 dx or int8 scroll refuses to merge so zero displacement is lost
-        val big1 = PadLinkProtocol.encodeMouseReport(0, dx = 30000, dy = 0)
-        val big2 = PadLinkProtocol.encodeMouseReport(0, dx = 5000, dy = 0)
-        assertNull(PadLinkProtocol.tryCoalesceMouseReports(big1, big2))
-        val scroll1 = PadLinkProtocol.encodeMouseReport(0, dx = 0, dy = 0, vscroll = 100)
-        val scroll2 = PadLinkProtocol.encodeMouseReport(0, dx = 0, dy = 0, vscroll = 50)
-        assertNull(PadLinkProtocol.tryCoalesceMouseReports(scroll1, scroll2))
-
-        // Full batch coalescing collapses runs of pure moves while preserving clicks and keyboard frames
-        val batch = listOf(
-            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(0, 5, -2)),
-            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(0, 7, 6)),
-            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(1, 0, 0)),
-            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(1, 4, 1)),
-            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(1, 3, -1)),
-            PadLinkProtocol.Frame(PadLinkProtocol.MSG_KEYBOARD, PadLinkProtocol.EMPTY_KEYBOARD_REPORT),
-            PadLinkProtocol.Frame(PadLinkProtocol.MSG_MOUSE, PadLinkProtocol.encodeMouseReport(0, -10, 2))
-        )
-        val out = ArrayList<PadLinkProtocol.Frame>()
-        HostSessionService.coalesceFrameBatch(batch, out)
-        assertEquals(4, out.size)
-        // 0: merged hover move (12, 4)
-        assertEquals(0, PadLinkProtocol.decodeMouseButtons(out[0].payload))
-        assertEquals(12, PadLinkProtocol.decodeMouseDx(out[0].payload))
-        assertEquals(4, PadLinkProtocol.decodeMouseDy(out[0].payload))
-        // 1: merged drag move (7, 0) with button=1
-        assertEquals(1, PadLinkProtocol.decodeMouseButtons(out[1].payload))
-        assertEquals(7, PadLinkProtocol.decodeMouseDx(out[1].payload))
-        assertEquals(0, PadLinkProtocol.decodeMouseDy(out[1].payload))
-        // 2: keyboard frame intact
-        assertEquals(PadLinkProtocol.MSG_KEYBOARD, out[2].type)
-        // 3: trailing mouse frame intact
-        assertEquals(-10, PadLinkProtocol.decodeMouseDx(out[3].payload))
     }
 
     @Test

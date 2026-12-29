@@ -159,29 +159,6 @@ object PadLinkProtocol {
     }
 
     /**
-     * Losslessly merges two consecutive 7-byte HID mouse reports when their button masks are
-     * identical and the summed axes fit within HID limits (int16 dx/dy, int8 vscroll/hscroll).
-     * Never merges across button transitions so click/release coordinates remain exact.
-     * Returns null when the two reports must stay separate.
-     */
-    fun tryCoalesceMouseReports(first: ByteArray, second: ByteArray): ByteArray? {
-        if (first.size != MOUSE_REPORT_SIZE || second.size != MOUSE_REPORT_SIZE) return null
-        val btn1 = decodeMouseButtons(first)
-        val btn2 = decodeMouseButtons(second)
-        if (btn1 != btn2) return null
-
-        val dx = decodeMouseDx(first) + decodeMouseDx(second)
-        val dy = decodeMouseDy(first) + decodeMouseDy(second)
-        val vs = first[5].toInt() + second[5].toInt()
-        val hs = first[6].toInt() + second[6].toInt()
-
-        if (dx !in -32767..32767 || dy !in -32767..32767 || vs !in -127..127 || hs !in -127..127) {
-            return null
-        }
-        return encodeMouseReport(btn1, dx, dy, vs, hs)
-    }
-
-    /**
      * Returns true when an 8-byte HID keyboard report represents Ctrl+C or Ctrl+X (without Alt/GUI),
      * used on the receiver to trigger an immediate low-latency clipboard pre-sync.
      */

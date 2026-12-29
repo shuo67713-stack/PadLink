@@ -90,7 +90,7 @@ class HostCaptureOverlay(
         override fun onInputDeviceRemoved(deviceId: Int) {
             inputForwarder.invalidateDeviceCache()
             if (active && HostSessionService.isConnected) {
-                inputForwarder.sendReleaseAll()
+                inputForwarder.releaseDevices()
             }
         }
     }
@@ -182,8 +182,8 @@ class HostCaptureOverlay(
             }
         }
 
-        override fun onPointerCaptureChanged(hasCapture: Boolean) {
-            super.onPointerCaptureChanged(hasCapture)
+        override fun onPointerCaptureChange(hasCapture: Boolean) {
+            super.onPointerCaptureChange(hasCapture)
             if (!active) return
             if (hasCapture) {
                 everCaptured = true

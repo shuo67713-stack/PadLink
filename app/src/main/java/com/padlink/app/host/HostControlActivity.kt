@@ -101,7 +101,7 @@ class HostControlActivity : AppCompatActivity() {
         override fun onInputDeviceRemoved(deviceId: Int) {
             inputForwarder.invalidateDeviceCache()
             if (!exiting && HostSessionService.isConnected) {
-                inputForwarder.sendReleaseAll()
+                inputForwarder.releaseDevices()
             }
         }
     }
