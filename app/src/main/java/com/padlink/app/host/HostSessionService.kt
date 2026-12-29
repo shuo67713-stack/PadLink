@@ -247,6 +247,10 @@ class HostSessionService : Service() {
         }
 
         if (ips.isEmpty()) {
+            // The caller may have used startForegroundService() (O+). Android then requires
+            // startForeground() within 5s even when the service stops immediately, otherwise
+            // the process is killed with a RemoteServiceException.
+            startForegroundInternal("未选择目标设备")
             stopSelf()
             return START_NOT_STICKY
         }

@@ -362,7 +362,8 @@ class MainActivity : AppCompatActivity() {
                 "1. 两台都开启「悬浮窗权限」（主控边缘划屏 + 被控防 ColorOS 后台冻结与远控防息屏），同连 5GHz Wi-Fi 或热点。\n" +
                 "2. 被控端启动后展示二维码 → 主控端点「扫码直连」秒连。\n" +
                 "3. 主控平板直接回桌面正常用你的 App，鼠标划向边缘自动对齐高度穿到另一台（四角防误触、拖拽不误跳、完全不黑屏）。\n" +
-                "4. 往回划边 / 手指点主控屏 / Ctrl+Alt+Q（或 Space）秒切回；跨屏往返自动双向同步剪贴板，也可按 Ctrl+Alt+V 手动补发。"
+                "4. 往回划边 / 手指点主控屏 / Ctrl+Alt+Q（或 Space）秒切回；跨屏往返自动双向同步剪贴板，也可按 Ctrl+Alt+V 手动补发。\n" +
+                "5. 无线扩展桌面（v3.0+）：主控「扫码扩展」后可用全局快捷键 Ctrl+Alt+→/← 把主屏应用或小窗甩到第二屏（Ctrl+Alt+M 一键来回），无需无障碍；部分 ROM 封锁 /dev/input 时用扩展页的「一键甩入/甩回」按钮。"
             textSize = 13f
             setTextColor(Color.parseColor("#7D8590"))
             setPadding(8, 20, 8, 0)

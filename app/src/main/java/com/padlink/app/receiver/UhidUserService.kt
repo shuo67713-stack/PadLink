@@ -27,6 +27,35 @@ import java.nio.charset.StandardCharsets
 @Keep
 class UhidUserService : IUhidService.Stub {
 
+    /**
+     * Opens the mouse and keyboard UHID devices and writes both CREATE2 requests.
+     * Every descriptor opened before a failure is closed, including the descriptor
+     * whose CREATE2 write failed, so repeated open attempts can never leak /dev/uhid fds.
+     */
+    internal object UhidDeviceOpener {
+        fun openBoth(
+            open: () -> FileDescriptor,
+            writeCreate: (FileDescriptor, ByteArray) -> Unit,
+            mouseCreate: ByteArray,
+            keyboardCreate: ByteArray,
+            close: (FileDescriptor) -> Unit
+        ): Pair<FileDescriptor, FileDescriptor> {
+            val opened = ArrayList<FileDescriptor>(2)
+            try {
+                val mFd = open()
+                opened.add(mFd)
+                writeCreate(mFd, mouseCreate)
+                val kFd = open()
+                opened.add(kFd)
+                writeCreate(kFd, keyboardCreate)
+                return mFd to kFd
+            } catch (t: Throwable) {
+                for (fd in opened) runCatching { close(fd) }
+                throw t
+            }
+        }
+    }
+
     internal class ClipboardMethodCache {
         var serviceClass: Class<*>? = null
         var method: Method? = null
@@ -303,26 +332,26 @@ class UhidUserService : IUhidService.Stub {
         }
         closeLocked()
         return try {
-            val mFd = Os.open("/dev/uhid", OsConstants.O_RDWR, 0)
-            val mCreate = PadLinkProtocol.buildUhidCreate2Req(
-                name = "PadLink Mouse",
-                vendorId = PadLinkProtocol.VENDOR_ID,
-                productId = PadLinkProtocol.PRODUCT_ID_MOUSE,
-                reportDesc = PadLinkProtocol.MOUSE_REPORT_DESC
+            val (mFd, kFd) = UhidDeviceOpener.openBoth(
+                open = { Os.open("/dev/uhid", OsConstants.O_RDWR, 0) },
+                writeCreate = { fd, req -> Os.write(fd, req, 0, req.size) },
+                mouseCreate = PadLinkProtocol.buildUhidCreate2Req(
+                    name = "PadLink Mouse",
+                    vendorId = PadLinkProtocol.VENDOR_ID,
+                    productId = PadLinkProtocol.PRODUCT_ID_MOUSE,
+                    reportDesc = PadLinkProtocol.MOUSE_REPORT_DESC
+                ),
+                keyboardCreate = PadLinkProtocol.buildUhidCreate2Req(
+                    name = "PadLink Keyboard",
+                    vendorId = PadLinkProtocol.VENDOR_ID,
+                    productId = PadLinkProtocol.PRODUCT_ID_KEYBOARD,
+                    reportDesc = PadLinkProtocol.KEYBOARD_REPORT_DESC
+                ),
+                close = { fd -> runCatching { Os.close(fd) } }
             )
-            Os.write(mFd, mCreate, 0, mCreate.size)
             synchronized(mouseLock) { mouseFd = mFd }
-            spawnUhidDrainThread("PadLink-UhidMouseRd", mFd, isMouse = true)
-
-            val kFd = Os.open("/dev/uhid", OsConstants.O_RDWR, 0)
-            val kCreate = PadLinkProtocol.buildUhidCreate2Req(
-                name = "PadLink Keyboard",
-                vendorId = PadLinkProtocol.VENDOR_ID,
-                productId = PadLinkProtocol.PRODUCT_ID_KEYBOARD,
-                reportDesc = PadLinkProtocol.KEYBOARD_REPORT_DESC
-            )
-            Os.write(kFd, kCreate, 0, kCreate.size)
             synchronized(keyboardLock) { keyboardFd = kFd }
+            spawnUhidDrainThread("PadLink-UhidMouseRd", mFd, isMouse = true)
             spawnUhidDrainThread("PadLink-UhidKbdRd", kFd, isMouse = false)
 
             // Let Android EventHub finish registering both HID nodes before first input arrives

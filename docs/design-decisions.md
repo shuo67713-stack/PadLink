@@ -109,6 +109,19 @@
 
 验证：本地 Kotlin 编译（Android API 35 `android.jar` + AIDL 编译桩）零错误；`SessionIoTest`、`ProtocolAndHidTest`、`DeskWireTest` 共 57 项单元测试全部通过（`0.144s`），对同一批 class 连跑 10 次 pass=10 / fail=0 无 flaky。完整 Android Gradle APK 构建、`concurrency` 与 Gradle 缓存的实际 CI 效果仍待实测。
 
+## 2026-12-29 · 3.2.0 审计修复与文档同步
+
+本轮对 `HostInputForwarder`、`HostSessionService`、`UhidUserService`、`DeskCapture`、`EvdevHotkeyMonitor`、`DeskTaskSelector` 等路径复核后，追加以下低风险修复：
+
+| 编号 | 采用方案 | 其他选项 | 取舍与待验证点 |
+|---|---|---|---|
+| 42 | 抽取 `UhidDeviceOpener.openBoth`：先打开并记录每个 fd，任一 `CREATE2` 写入或第二次 open 失败时统一关闭所有已打开 fd 后再抛出；成功后统一挂载并启动排空线程 | 先写 CREATE2 再赋值 `mouseFd/keyboardFd`；失败只清已赋值 fd | 修复 `/dev/uhid` 描述符在写失败时泄漏的真实缺陷；失败路径先 `Os.close` 而不发 destroy 请求（设备未创建），成功路径行为不变。 |
+| 43 | `HostInputForwarder` 的 `Ctrl+Alt+Q/Space` 退出改为走纯函数 `isHostExitShortcut`，要求 `ACTION_DOWN` 且 `repeatCount == 0` | 维持只判断 `ACTION_DOWN` | 防止长按组合键重复触发 `onExitRequested`；与 `Ctrl+Alt+V` 的去重语义一致。 |
+| 44 | `HostSessionService.onStartCommand` 在 `ips.isEmpty()` 时先 `startForegroundInternal` 再 `stopSelf` | 保持直接 `stopSelf` | 调用方在 O+ 使用 `startForegroundService`，不先进入前台会触发 5 秒 FGS 超时崩溃；该路径只在异常调用时走到，正常连接不受影响。 |
+| 45 | 更新 `README.md` 到 v3.2.0（补 v3.0/v3.1/v3.2 能力、24dp/12dp 死区与 3dp/5dp 条宽、构建与测试说明并注明缺少 `gradlew`）；`MainActivity` 使用说明补全局热键与扩展桌面入口 | 只改版本号；补 `gradlew` 二进制 | 修正与代码不一致的 72dp 描述和过期标题；本地 JVM 测试夹具不依赖 wrapper，CI 由 setup-gradle 提供 Gradle，故不引入未经验证的 wrapper jar。 |
+
+验证：本地 Kotlin 编译（Android API 35 `android.jar` + AIDL 编译桩）零错误；`SessionIoTest`、`ProtocolAndHidTest`、`DeskWireTest` 共 59 项单元测试全部通过；新增 `uhidDeviceOpenerClosesEveryOpenedFdOnFailure` 与 `hostExitShortcutIgnoresAutoRepeatAndNonExitKeys` 覆盖失败关闭 fd 与重复按键去重。完整 Android Gradle APK 构建与真机 `/dev/input`、自由小窗跨屏迁移仍待实测。
+
 ## 后续追加格式
 
 时间 / 版本 · 场景 · 采用方案 · 其他选项 · 取舍 · 验证结果或待验证项 · 替代的旧编号（如有）。

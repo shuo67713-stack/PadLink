@@ -6,6 +6,7 @@ import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
 import com.padlink.app.host.HostSessionService
+import com.padlink.app.host.isHostExitShortcut
 import com.padlink.app.net.LanDiscovery
 import com.padlink.app.net.QrPairing
 import com.padlink.app.protocol.EntrySnapAligner
@@ -32,6 +33,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.io.FileDescriptor
 
 class ProtocolAndHidTest {
 
@@ -1045,5 +1047,67 @@ class ProtocolAndHidTest {
             assertFalse("$rel must not contain blue line color", src.contains("#AA4D9EFF"))
             assertFalse("$rel must not contain edgeGlow", src.contains("edgeGlow"))
         }
+    }
+
+    @Test
+    fun hostExitShortcutIgnoresAutoRepeatAndNonExitKeys() {
+        assertTrue(isHostExitShortcut(KeyEvent.ACTION_DOWN, 0, true, true, KeyEvent.KEYCODE_Q))
+        assertTrue(isHostExitShortcut(KeyEvent.ACTION_DOWN, 0, true, true, KeyEvent.KEYCODE_SPACE))
+        // Holding the combo down must not call onExitRequested repeatedly.
+        assertFalse(isHostExitShortcut(KeyEvent.ACTION_DOWN, 1, true, true, KeyEvent.KEYCODE_Q))
+        assertFalse(isHostExitShortcut(KeyEvent.ACTION_UP, 0, true, true, KeyEvent.KEYCODE_Q))
+        assertFalse(isHostExitShortcut(KeyEvent.ACTION_DOWN, 0, false, true, KeyEvent.KEYCODE_Q))
+        assertFalse(isHostExitShortcut(KeyEvent.ACTION_DOWN, 0, true, false, KeyEvent.KEYCODE_Q))
+        assertFalse(isHostExitShortcut(KeyEvent.ACTION_DOWN, 0, true, true, KeyEvent.KEYCODE_V))
+    }
+
+    @Test
+    fun uhidDeviceOpenerClosesEveryOpenedFdOnFailure() {
+        val closed = ArrayList<FileDescriptor>()
+        val first = FileDescriptor()
+        val second = FileDescriptor()
+        var opened = 0
+        val openedFds = listOf(first, second)
+
+        // Keyboard CREATE2 write fails: both the mouse and keyboard fds must be closed.
+        val writeError = runCatching {
+            UhidUserService.UhidDeviceOpener.openBoth(
+                open = { openedFds[opened++] },
+                writeCreate = { fd, _ -> if (fd === second) throw IllegalStateException("ENODEV") },
+                mouseCreate = ByteArray(4),
+                keyboardCreate = ByteArray(4),
+                close = { closed.add(it) }
+            )
+        }
+        assertTrue(writeError.isFailure)
+        assertEquals(listOf(first, second), closed)
+
+        // Second open fails: the first fd must be closed.
+        closed.clear()
+        opened = 0
+        val openError = runCatching {
+            UhidUserService.UhidDeviceOpener.openBoth(
+                open = { if (opened == 0) openedFds[0].also { opened++ } else throw IllegalStateException("EBUSY") },
+                writeCreate = { _, _ -> },
+                mouseCreate = ByteArray(4),
+                keyboardCreate = ByteArray(4),
+                close = { closed.add(it) }
+            )
+        }
+        assertTrue(openError.isFailure)
+        assertEquals(listOf(first), closed)
+
+        // Success path returns both fds and closes nothing.
+        closed.clear()
+        opened = 0
+        val (m, k) = UhidUserService.UhidDeviceOpener.openBoth(
+            open = { openedFds[opened++] },
+            writeCreate = { _, _ -> },
+            mouseCreate = ByteArray(4),
+            keyboardCreate = ByteArray(4),
+            close = { closed.add(it) }
+        )
+        assertTrue(m === first && k === second)
+        assertTrue(closed.isEmpty())
     }
 }

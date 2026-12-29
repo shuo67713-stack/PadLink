@@ -11,6 +11,22 @@ import com.padlink.app.protocol.PadLinkProtocol
 import com.padlink.app.protocol.PointerMotionProcessor
 
 /**
+ * Pure shortcut predicate shared with tests: Ctrl+Alt+Q/Space exits remote control
+ * on a fresh key press only (auto-repeat must not fire the exit twice).
+ */
+internal fun isHostExitShortcut(
+    action: Int,
+    repeatCount: Int,
+    ctrlPressed: Boolean,
+    altPressed: Boolean,
+    keyCode: Int
+): Boolean = action == KeyEvent.ACTION_DOWN &&
+    repeatCount == 0 &&
+    ctrlPressed &&
+    altPressed &&
+    (keyCode == KeyEvent.KEYCODE_Q || keyCode == KeyEvent.KEYCODE_SPACE)
+
+/**
  * Shared pure input-forwarding engine used by both [HostCaptureOverlay] (primary zero-Activity
  * overlay capture) and [HostControlActivity] (fallback Activity capture).
  * Guarantees identical relative mouse, touchpad, scroll, keyboard, shortcut, and release behavior.
@@ -62,10 +78,13 @@ class HostInputForwarder(
         }
 
         // Escape shortcuts: Ctrl + Alt + Q or Ctrl + Alt + Space returns immediately to host
-        if (event.action == KeyEvent.ACTION_DOWN &&
-            event.isCtrlPressed &&
-            event.isAltPressed &&
-            (event.keyCode == KeyEvent.KEYCODE_Q || event.keyCode == KeyEvent.KEYCODE_SPACE)
+        if (isHostExitShortcut(
+                action = event.action,
+                repeatCount = event.repeatCount,
+                ctrlPressed = event.isCtrlPressed,
+                altPressed = event.isAltPressed,
+                keyCode = event.keyCode
+            )
         ) {
             onExitRequested()
             return true
