@@ -137,9 +137,12 @@ class DisplayInput(
         worker.postAtTime(action, events, SystemClock.uptimeMillis())
     }
 
-    /** left = leaving the host through its left edge, hence arriving on the right. */
+    /**
+     * @param center land in the middle of the extended display instead of at the
+     * matching edge. Edge crossings keep the momentum-continuing edge entry.
+     */
     @Suppress("DEPRECATION")
-    fun enter(left: Boolean, yRatio: Float) {
+    fun enter(left: Boolean, yRatio: Float, center: Boolean = false) {
         if (!ready || !yRatio.isFinite()) {
             onReturn?.invoke()
             return
@@ -162,7 +165,8 @@ class DisplayInput(
             pixelPerCount = pixelPerCount,
             sensitivity = HostSessionService.pointerSensitivity,
             naturalScroll = HostSessionService.naturalScroll,
-            nowMs = SystemClock.uptimeMillis()
+            nowMs = SystemClock.uptimeMillis(),
+            center = center
         )
         send { it.enter() && it.pointer(nx, ny, 0, 0f, 0f, 0) }
         onCursor?.invoke(nx, ny)

@@ -96,6 +96,19 @@
 
 验证：本地 Kotlin 编译（Android API 35 `android.jar` + AIDL 编译桩）零错误零警告；`SessionIoTest`、`ProtocolAndHidTest`、`DeskWireTest` 共 54 项单元测试全部通过（`0.111s`）。完整 Android Gradle APK 构建与双平板 ColorOS 真机 `/dev/input` 读取权限、小窗迁移与全屏化效果仍待实测。
 
+## 2026-12-29 18:35 · 3.2.0 审查修复（本地未推送，版本号不变）
+
+对 3.2.0 做独立审查后落地三处修复，均不改变独立键鼠模式与 01–37 的既有语义。
+
+| 编号 | 采用方案 | 其他选项 | 取舍与待验证点 |
+|---|---|---|---|
+| 38 | 主界面版本文案改为读取 `BuildConfig.VERSION_NAME`，不再硬编码 `v3.1.0` | 继续手写版本号；每次发版手动改 | 界面版本号曾落后 `versionName` 一个版本（3.1.0 vs 3.2.0），发版漏改即长期显示错误版本；改为构建期注入后不会再漂移。 |
+| 39 | 非边缘入场（快捷键甩屏 / 桌面按钮）改为落点在扩展屏中心 `(0.5, 0.5)` 并直接置 `leftEntryZone = true`；边缘划入路径完全不变 | 保持与边缘入场一致；入场后延迟若干毫秒再放开返回 | 快捷键入场没有跨屏动量，落点贴着返回边时用户轻推即被弹回主屏；居中后立即可正常返回。边缘入场保留 120ms 防抖与贴边落点，`DeskPointerController.enter` 新增 `center` 参数默认 `false`，旧调用与旧测试行为不变。 |
+| 40 | `EvdevHotkeyMonitor` 的 `open` 失败由「永久拉黑」改为「连续失败 3 次后进入 15s 退避再重试」，`close()` 改为幂等（`closed` 标志 + `@Synchronized`），删除 `emptyDirLogged` 死代码，保留 1500ms 重扫与设备消失立即重扫 | 保持永久拉黑；失败即放弃整个监听 | 旧实现一次 `EACCES`/`EBUSY` 就永久放弃该节点，Shizuku 授权或蓝牙键盘稍后恢复也再也不监听，只能重启会话；退避重试可自愈且不会高频重开。`close()` 幂等避免重复写唤醒管道与重复 `interrupt`。15s 退避为估计值，需真机确认断连恢复耗时。 |
+| 41 | `gradle.properties` 开启 `org.gradle.caching` / `org.gradle.parallel`；`build.yml` 增加按 `workflow-ref` 分组的 `concurrency`，仅对 `pull_request` 取消进行中的旧运行 | 保持现状；push 也取消 | 单模块项目并行收益有限，但 CI 二次构建可复用缓存；PR 连续推送时取消旧运行可避免队列堆积。push 到 main 不取消，避免中断正在产出的 artifact。 |
+
+验证：本地 Kotlin 编译（Android API 35 `android.jar` + AIDL 编译桩）零错误；`SessionIoTest`、`ProtocolAndHidTest`、`DeskWireTest` 共 57 项单元测试全部通过（`0.144s`），对同一批 class 连跑 10 次 pass=10 / fail=0 无 flaky。完整 Android Gradle APK 构建、`concurrency` 与 Gradle 缓存的实际 CI 效果仍待实测。
+
 ## 后续追加格式
 
 时间 / 版本 · 场景 · 采用方案 · 其他选项 · 取舍 · 验证结果或待验证项 · 替代的旧编号（如有）。

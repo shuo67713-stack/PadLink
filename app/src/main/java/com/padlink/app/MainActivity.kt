@@ -158,7 +158,7 @@ class MainActivity : AppCompatActivity() {
         scroll.addView(root)
 
         root.addView(TextView(this).apply {
-            text = "PadLink v3.1.0 双平板协同"
+            text = "PadLink v${BuildConfig.VERSION_NAME} 双平板协同"
             textSize = 24f
             setTextColor(Color.WHITE)
         })

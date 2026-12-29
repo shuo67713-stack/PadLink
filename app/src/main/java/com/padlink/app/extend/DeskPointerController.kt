@@ -38,6 +38,12 @@ internal class DeskPointerController {
     val normalizedY: Float get() = (y / maxY).coerceIn(0f, 1f)
     val isActive: Boolean get() = active
 
+    /**
+     * @param center land in the middle of the extended display instead of at the
+     *   matching edge. Used by non-edge entries (hotkey fling / button) where there
+     *   is no crossing momentum to continue, so the cursor must not start inside the
+     *   return zone and the anti-bounce guard must not apply.
+     */
     fun enter(
         left: Boolean,
         yRatio: Float,
@@ -46,7 +52,8 @@ internal class DeskPointerController {
         pixelPerCount: Float,
         sensitivity: Float,
         naturalScroll: Boolean,
-        nowMs: Long
+        nowMs: Long,
+        center: Boolean = false
     ): Pair<Float, Float> {
         val safeW = width.coerceAtLeast(2)
         val safeH = height.coerceAtLeast(2)
@@ -55,13 +62,13 @@ internal class DeskPointerController {
         this.left = left
         this.pixelPerCount = if (pixelPerCount.isFinite()) pixelPerCount.coerceIn(0.5f, 8f) else 1f
         val insetPx = maxOf(8f, minOf(20f, safeW * 0.007f)).coerceAtMost(maxX * 0.25f)
-        x = if (left) maxX - insetPx else insetPx
+        x = if (center) maxX * 0.5f else if (left) maxX - insetPx else insetPx
         val safeYRatio = if (yRatio.isFinite()) yRatio.coerceIn(0f, 1f) else 0.5f
-        y = maxY * safeYRatio
+        y = if (center) maxY * 0.5f else maxY * safeYRatio
         entryZonePx = maxOf(28f, insetPx * 2.5f)
         returnPushThresholdPx = maxOf(18f, 10f * maxOf(1f, this.pixelPerCount))
         returnGuardUntilMs = nowMs + RETURN_GUARD_MS
-        leftEntryZone = false
+        leftEntryZone = center
         returnPushAccum = 0f
         lastButtons = 0
         motion.sensitivity = if (sensitivity.isFinite()) sensitivity.coerceIn(0.25f, 4f) else 1f

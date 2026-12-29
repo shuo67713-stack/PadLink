@@ -166,7 +166,7 @@ internal class DeskCapture(
                 }
                 handler.removeCallbacks(captureRetryRunnable)
                 handler.removeCallbacks(captureTimeoutRunnable)
-                input.enter(this@DeskCapture.left, entryY)
+                input.enter(this@DeskCapture.left, entryY, center = !enteredByEdge)
             } else if (everCaptured) {
                 exit()
             }
@@ -255,7 +255,7 @@ internal class DeskCapture(
         if (!active || currentTier != CaptureTier.ACTIVITY) return
         if (hasCapture) {
             everCaptured = true
-            input.enter(left, entryY)
+            input.enter(left, entryY, center = !enteredByEdge)
         } else if (everCaptured) {
             exit()
         }

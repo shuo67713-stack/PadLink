@@ -29,6 +29,7 @@ internal class EvdevHotkeyMonitor(
     private val state = EvdevHotkeyState()
 
     @Volatile private var running = false
+    private var closed = false
     private var worker: Thread? = null
     @Volatile private var wakeRead: FileDescriptor? = null
     @Volatile private var wakeWrite: FileDescriptor? = null
@@ -36,7 +37,7 @@ internal class EvdevHotkeyMonitor(
 
     @Synchronized
     fun start() {
-        if (running) return
+        if (running || closed) return
         running = true
         val pipes = runCatching { Os.pipe() }.getOrNull()
         if (pipes != null && pipes.size == 2) {
@@ -48,7 +49,10 @@ internal class EvdevHotkeyMonitor(
         t.start()
     }
 
+    @Synchronized
     override fun close() {
+        if (closed) return
+        closed = true
         running = false
         synchronized(pipeLock) {
             val w = wakeWrite
@@ -61,39 +65,43 @@ internal class EvdevHotkeyMonitor(
 
     private fun runLoop() {
         val devices = LinkedHashMap<String, OpenDevice>()
-        val failed = HashSet<String>()
+        val failedAttempts = HashMap<String, Int>()
+        val lastAttemptAt = HashMap<String, Long>()
         val buf = ByteArray(24 * 64)
         var nextScanMs = Long.MIN_VALUE
-        var emptyDirLogged = false
 
         try {
             while (running) {
                 val now = SystemClock.uptimeMillis()
                 if (now >= nextScanMs) {
                     val paths = scanCandidatePaths()
-                    if (paths.isEmpty()) {
-                        emptyDirLogged = true
-                    } else if (emptyDirLogged) {
-                        emptyDirLogged = false
-                    }
                     for (existing in devices.keys.toList()) {
                         if (existing !in paths) {
                             devices.remove(existing)?.let { closeFd(it.fd) }
                             state.onDeviceRemoved(existing)
                         }
                     }
-                    failed.retainAll(paths)
+                    failedAttempts.keys.retainAll(paths)
+                    lastAttemptAt.keys.retainAll(paths)
                     for (path in paths) {
-                        if (path in devices || path in failed) continue
+                        if (path in devices) continue
+                        var attempts = failedAttempts[path] ?: 0
+                        if (attempts >= MAX_OPEN_ATTEMPTS) {
+                            val last = lastAttemptAt[path] ?: 0L
+                            if (now - last < OPEN_RETRY_BACKOFF_MS) continue
+                            attempts = 0
+                        }
+                        lastAttemptAt[path] = now
                         try {
                             val flags = OsConstants.O_RDONLY or OsConstants.O_NONBLOCK or OsConstants.O_CLOEXEC
                             val fd = Os.open(path, flags, 0)
                             devices[path] = OpenDevice(fd, is64Bit)
-                            failed.remove(path)
+                            failedAttempts.remove(path)
+                            lastAttemptAt.remove(path)
                         } catch (_: ErrnoException) {
-                            failed.add(path)
+                            failedAttempts[path] = attempts + 1
                         } catch (_: Throwable) {
-                            failed.add(path)
+                            failedAttempts[path] = attempts + 1
                         }
                     }
                     nextScanMs = now + RESCAN_INTERVAL_MS
@@ -228,5 +236,7 @@ internal class EvdevHotkeyMonitor(
         val EVENT_NODE_REGEX = Regex("^event[0-9]+$")
         const val RESCAN_INTERVAL_MS = 1500L
         const val POLL_TIMEOUT_MS = 1500
+        const val MAX_OPEN_ATTEMPTS = 3
+        const val OPEN_RETRY_BACKOFF_MS = 15_000L
     }
 }

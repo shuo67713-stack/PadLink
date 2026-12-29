@@ -608,4 +608,61 @@ class DeskWireTest {
             assertFalse("$rel must not contain edgeGlow", src.contains("edgeGlow"))
         }
     }
+
+    @Test fun nonEdgeEntryLandsInCenterWithoutReturnGuard() {
+        val ctl = DeskPointerController()
+        val (nx, ny) = ctl.enter(
+            left = false,
+            yRatio = 0.2f,
+            width = 2240,
+            height = 1584,
+            pixelPerCount = 2.0f,
+            sensitivity = 1.5f,
+            naturalScroll = false,
+            nowMs = 1000L,
+            center = true
+        )
+        assertEquals(0.5f, nx, 0.01f)
+        assertEquals(0.5f, ny, 0.01f)
+
+        // Already outside the entry zone: a deliberate push back must return immediately,
+        // even inside the 120ms anti-bounce window that protects edge crossings.
+        val returned = ctl.onRelativeMove(rawDx = -500f, rawDy = 0f, buttons = 0, nowMs = 1010L)
+        assertNotNull(returned)
+        assertTrue(returned!!.returned)
+        assertFalse(ctl.isActive)
+    }
+
+    @Test fun hotkeyFlingUsesCenteredEntryAndEvdevMonitorRecoversFromOpenFailure() {
+        fun locate(rel: String): File = listOf(File(rel), File("app/$rel")).first { it.exists() }
+
+        val capture = locate("src/main/java/com/padlink/app/extend/DeskCapture.kt").readText()
+        assertTrue(
+            "non-edge entries must land centered",
+            capture.contains("input.enter(this@DeskCapture.left, entryY, center = !enteredByEdge)")
+        )
+        assertTrue(
+            "activity tier must use the same centered entry rule",
+            capture.contains("input.enter(left, entryY, center = !enteredByEdge)")
+        )
+
+        val monitor = locate("src/main/java/com/padlink/app/extend/EvdevHotkeyMonitor.kt").readText()
+        assertTrue(
+            "a permanently failed open must not blacklist the node forever",
+            monitor.contains("MAX_OPEN_ATTEMPTS") && monitor.contains("OPEN_RETRY_BACKOFF_MS")
+        )
+        assertFalse("dead empty-dir flag must be gone", monitor.contains("emptyDirLogged"))
+        assertTrue("close() must be idempotent", monitor.contains("if (closed) return"))
+        assertTrue("rescan cadence must stay at 1500ms", monitor.contains("RESCAN_INTERVAL_MS = 1500L"))
+    }
+
+    @Test fun aboutLabelFollowsBuildConfigVersionName() {
+        fun locate(rel: String): File = listOf(File(rel), File("app/$rel")).first { it.exists() }
+        val main = locate("src/main/java/com/padlink/app/MainActivity.kt").readText()
+        assertTrue(
+            "version label must not be hardcoded",
+            main.contains("PadLink v\${BuildConfig.VERSION_NAME}")
+        )
+        assertFalse("stale hardcoded version must be gone", main.contains("PadLink v3.1.0"))
+    }
 }
